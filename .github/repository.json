@@ -1,0 +1,9 @@
+{
+  "description": "Ilmek is an open-source Git GUI for managing multiple repositories on macOS, Windows and Linux. Batch fetch, pull and push, review diffs and browse self-hosted Git servers.",
+  "topics": [
+    "git", "git-client", "git-gui", "version-control", "git-manager",
+    "multi-repo", "repository-management", "git-automation", "git-worktree",
+    "github", "gitlab", "bitbucket", "azure-devops", "gitea", "forgejo",
+    "codeberg", "self-hosted", "rust", "egui", "mcp-server"
+  ]
+}

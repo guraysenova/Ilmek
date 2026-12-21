@@ -1,0 +1,1 @@
+Read [AGENTS.md](../AGENTS.md) and [CONTRIBUTING.md](../CONTRIBUTING.md) before editing Ilmek. They define the repository map, Git safety rules, test commands and review expectations. Keep feature-specific guidance in those shared files.

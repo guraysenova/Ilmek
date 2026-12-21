@@ -1,0 +1,58 @@
+#!/bin/sh
+set -eu
+mkdir -p dist
+stage=$(mktemp -d)
+install -Dm755 target/release/ilmek "$stage/usr/bin/ilmek"
+mkdir -p "$stage/usr/share/applications"
+cat > "$stage/usr/share/applications/ilmek.desktop" <<'END'
+[Desktop Entry]
+Name=Ilmek
+Type=Application
+Exec=ilmek
+Icon=ilmek
+Categories=Development;RevisionControl;
+Comment=Manage multiple Git repositories and review changes
+Keywords=Git;GitHub;GitLab;repositories;version control;
+END
+mkdir -p "$stage/usr/share/icons/hicolor/scalable/apps"
+cp assets/ilmek.svg "$stage/usr/share/icons/hicolor/scalable/apps/ilmek.svg"
+install -d "$stage/usr/share/doc/ilmek"
+cp LICENSE vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$stage/usr/share/doc/ilmek/"
+tar -czf dist/Ilmek-Linux-x64.tar.gz -C "$stage/usr/bin" ilmek -C "$stage/usr/share/doc/ilmek" LICENSE LICENSE-APACHE LOCAL-CHANGES.md
+mkdir "$stage/DEBIAN"
+cat > "$stage/DEBIAN/control" <<'END'
+Package: ilmek
+Version: 0.1.0
+Architecture: amd64
+Maintainer: Ilmek
+Depends: git, libgl1, libxkbcommon0
+Description: Desktop multi-repository Git client
+END
+dpkg-deb --root-owner-group --build "$stage" dist/Ilmek-Linux-x64.deb
+mkdir -p "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/RPMS" "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SRPMS"
+cat > "$HOME/rpmbuild/SPECS/ilmek.spec" <<END
+Name: ilmek
+Version: 0.1.0
+Release: 1
+Summary: Desktop multi-repository Git client
+License: MIT AND Apache-2.0
+Requires: git
+%description
+Ilmek
+%install
+mkdir -p %{buildroot}
+cp -R "$stage/usr" %{buildroot}/
+%files
+/usr/share/doc/ilmek
+/usr/bin/ilmek
+/usr/share/applications/ilmek.desktop
+/usr/share/icons/hicolor/scalable/apps/ilmek.svg
+END
+rpmbuild -bb "$HOME/rpmbuild/SPECS/ilmek.spec"
+cp "$HOME"/rpmbuild/RPMS/x86_64/ilmek-0*.rpm dist/Ilmek-Linux-x64.rpm
+cp "$stage/usr/share/applications/ilmek.desktop" "$stage/"
+cp "$stage/usr/share/icons/hicolor/scalable/apps/ilmek.svg" "$stage/"
+ln -s usr/bin/ilmek "$stage/AppRun"
+curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
+chmod +x "$RUNNER_TEMP/appimagetool"
+ARCH=x86_64 "$RUNNER_TEMP/appimagetool" --appimage-extract-and-run "$stage" dist/Ilmek-Linux-x64.AppImage

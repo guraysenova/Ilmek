@@ -1,0 +1,44 @@
+# Git hosting accounts and self-hosted servers
+
+Open **Hosting → Accounts → Add account**. Choose the host, give the profile a unique name such as Work or Personal, and complete the fields for that host. Use **Save & browse** to load repositories. For GitHub CLI, use the existing sign-in panel under Accounts.
+
+![Hosting accounts with an example self-hosted GitLab profile and a generic Git collection](images/accounts.png)
+
+## Connection options
+
+| Provider | Profile scope and authentication | Reviews |
+| --- | --- | --- |
+| GitHub | Personal access token or existing GitHub CLI sign-in | Pull requests and issues |
+| GitHub Enterprise | HTTPS server root and personal access token. Enterprise Server uses the v3 API. A dedicated ghe.com hostname uses its API subdomain. | Pull requests and issues |
+| GitLab | GitLab.com or a self-managed HTTPS root and personal access token. Lists [membership projects](https://docs.gitlab.com/api/projects/) and nested groups. | Merge requests and issues |
+| Bitbucket Cloud | One [workspace](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-workspaces/) slug, Atlassian account email and Bitbucket API token per profile | Pull requests and issues where the tracker endpoint is available |
+| Bitbucket Data Center | HTTPS server root including any context path, and a personal access token | Pull requests. External issue trackers are separate. |
+| Azure DevOps | Organization or collection URL such as `https://dev.azure.com/my-org` and a personal access token. The adapter uses [Git repositories](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/repositories/list?view=azure-devops-rest-7.1) and [work item queries](https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/wiql/query-by-wiql?view=azure-devops-rest-7.1) from REST API 7.1. | Pull requests and project-wide work items |
+| Gitea, Forgejo | HTTPS server root and access token. See [Gitea repositories](https://docs.gitea.com/api/1.27/operations/user-current-list-repos/) and [Forgejo authentication](https://forgejo.org/docs/latest/user/api/usage/). | Pull requests and issues |
+| Codeberg | Access token for codeberg.org | Pull requests and issues |
+| Generic Git | One credential-free HTTPS or SSH clone URL per line, with unique repository paths | Local Git functions only |
+
+For self-hosted instances, enter the site root including the port or installation path, without an API suffix. Use HTTPS with a certificate trusted by curl. The client does not follow HTTP redirects with credentials. Use the final server URL directly. Allow read access to the repositories and review data you want to see. Some hosts require separate work item or issue permissions.
+
+## Browse and clone
+
+Use **Hosting → Browse & clone** to switch profiles. The second dropdown groups the account’s repositories by owner, project or namespace. An organization with no visible repositories may be absent. For Bitbucket Cloud or Azure DevOps, add a separate profile for each workspace or organization.
+
+![Repository filters with a GitLab group selected](images/providers.png)
+
+Choose a folder once per profile and namespace. Select **Cloned** to open local copies or assign several to a category. **Not cloned** shows projects without a matching remote in known locations. The dashboard prefers origin when a repository has several remotes. Custom SSH aliases can prevent matching.
+
+For a new clone, inspect the suggested URL and directory. Profiles use HTTPS by default. **Prefer SSH** uses the host’s SSH address when it matches the repository. Otherwise the browser displays the HTTPS address. For custom SSH aliases, use **Clone / New** or a generic Git collection.
+
+## Review work
+
+Choose **Reviews** on a browser row or open **Hosting → Reviews** inside a local repository. For a local repository, choose an account matching origin. Switch between pull requests and issues, then expand a title to see the available status, author, branches and description. Use the link to comment, approve or merge on the host. Lists show the first page of results. GitHub CLI’s existing Actions, Releases and other GitHub commands remain available with the CLI profile.
+
+## Account and credential boundaries
+
+- Profile names, server URLs, workspace names, email and generic repository lists are saved with settings. Review this metadata before sharing a settings export.
+- Entered API tokens stay in memory for the session. Use the account menu to lock, edit or remove a profile. Closing to the tray keeps the session running. Quit to end it.
+- The API token is used for discovery and review requests. Git uses the system credential helper or SSH configuration for clone, fetch, pull and push. Switching the browser profile leaves existing remotes and Git identities unchanged.
+- If a repository is visible but Git cannot clone it, check your Git credential helper or SSH key for the displayed host. For two accounts on the same service, use separate SSH aliases or a credential helper configured to distinguish the accounts.
+
+[User guide](user-guide.md) · [Project overview](../README.md)

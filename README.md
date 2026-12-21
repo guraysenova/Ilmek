@@ -1,0 +1,91 @@
+<p align="center">
+  <img src="assets/ilmek.png" alt="Ilmek" width="88" height="88">
+</p>
+
+# Ilmek — a Git GUI for multiple repositories
+
+**Pull all your projects, push a selected few, and see what changed across your workspace.**
+
+Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built with Rust and egui. Point it at a folder and it finds the Git repositories inside. See the current branch, changed files and incoming and outgoing commits for each project in one view.
+
+[Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
+
+![Ilmek showing nine repositories with branch, changed files, ahead and behind counts and three checked projects](docs/images/workspace.png)
+
+## Where Ilmek helps
+
+Imagine a product split across a web app, an API, a mobile client and several shared packages. On Monday morning you need all of them up to date. By Friday, only the API and two packages are ready to push.
+
+| What you want to do | How to do it in Ilmek |
+| --- | --- |
+| Start the day up to date | **Refresh** rescans nested folders and fetches remote state. **All shown → Pull all** fast-forwards the visible repositories. |
+| Work on one part of a product | Create a category such as Backend or Mobile. A repository can belong to several categories. Each category can have its own commit title and message. |
+| Ship changes from a few repositories | Check the rows and use **Push checked**. Ilmek remembers selections between sessions. Hidden rows are excluded from list actions. |
+| Find work you missed | Filter by local changes, incoming commits, outgoing commits or conflicts. Click a tray count to open the matching list. |
+| Keep working without opening a window | Fetch, pull or push the entire workspace or a category from the system tray. A notification summarizes the results. |
+| Repeat routine maintenance | Save a workflow, schedule eligible actions and run independent repositories in parallel. Linked worktrees share a queue. |
+
+> [!IMPORTANT]
+> **Push all can create commits.** Ilmek pushes existing outgoing commits first and leaves local edits alone in those repositories. When there are no outgoing commits and a default title is configured, it can stage all changes, including new non-ignored files, commit and push. Review the dashboard preview first. Tray pushes run immediately and ignore dashboard filters.
+
+## Review one repository
+
+Open a repository to stage individual lines, compare before and after images, write a commit message or inspect the history graph. Use the branch picker to switch quickly, or compare branches and review the merge direction before choosing a merge strategy.
+
+![Ilmek comparing a feature branch with main before a merge](docs/images/branches.png)
+
+## Current limitations
+
+- **Batch operations are independent.** If one push fails, earlier successful pushes remain on their remotes. Check the result for each repository before retrying.
+- **Pull All only fast-forwards.** Diverged branches need individual attention. Fetch first when you need current ahead and behind counts.
+- **Hosting features vary.** Review lists show the first page of results. Open the provider link for comments, approvals and remote merges. Generic Git servers need a list of clone URLs.
+- **Git and API credentials are separate.** Profile tokens last for the session. Git uses your configured credential helper or SSH keys for network operations.
+- **Background jobs need Ilmek running.** Closing to the tray keeps it available. Linux tray support depends on the desktop environment.
+- **Early release.** Provider tests use fixtures and a local HTTPS server. Live enterprise configurations and native Windows and Linux desktop behavior need more testing. The local macOS package is ad hoc signed.
+
+## Get started
+
+Install Git, a current stable Rust toolchain and native build tools. Linux needs a graphical session with OpenGL and a file chooser portal. Build from source with
+
+```sh
+git clone https://github.com/guraysenova/Ilmek.git
+cd Ilmek
+cargo run --locked --release
+```
+
+1. Choose a trusted parent folder. Git commands may invoke hooks or credential helpers.
+2. Click **Refresh** to discover nested repositories and fetch tracking information.
+3. Check a few repositories or make a category. Confirm the displayed count before your first batch action.
+
+No hosting account is required to work with local repositories. Configure Git credentials and upstream branches before syncing. Provider browsing, update checks and optional model requests use curl. The GitHub CLI enables device sign-in and advanced GitHub operations.
+
+## Hosting accounts and self-hosted Git servers
+
+Connect multiple accounts in **Hosting → Accounts**. Browse GitHub, GitHub Enterprise, GitLab, Bitbucket Cloud, Bitbucket Data Center, Azure DevOps, Gitea, Forgejo and Codeberg. Filter by clone status, assign existing copies to categories and remember destinations per account and namespace.
+
+<details>
+<summary>See the repository browser</summary>
+
+![Selecting a GitLab group, filtering cloned projects and opening reviews in Ilmek](docs/images/providers.png)
+
+</details>
+
+[Provider setup and feature coverage](docs/providers.md) · [Branches, categories, shortcuts and automation](docs/user-guide.md)
+
+## Optional AI and MCP tools
+
+AI assistance is off by default. Connect a local or remote model to draft a commit message or review a diff. Inspect the excerpt before sending it. Ilmek also provides a read-only Model Context Protocol server for explicitly selected repositories.
+
+[Configure AI and MCP](docs/ai.md) · [Machine-readable documentation index](llms.txt)
+
+## Contributing
+
+Reports from real multi-repository workflows are especially useful. Include your operating system, Git version, steps to reproduce and what you expected. Remove private paths, tokens and remote URLs.
+
+[Open an issue](https://github.com/guraysenova/Ilmek/issues) · [Contributor guide](CONTRIBUTING.md) · [Coding agent instructions](AGENTS.md) · [Desktop build template](.github/desktop-build.yml)
+
+## License
+
+Ilmek is available under the [MIT License](LICENSE). The vendored eframe code retains its [Apache 2.0 license](vendor/eframe/LICENSE-APACHE) and [local change notes](vendor/eframe/LOCAL-CHANGES.md).
+
+The Ilmek mark connects two Git nodes with a single loop of thread. [Vector icon](assets/ilmek.svg) · [High-resolution PNG](assets/ilmek-512.png)

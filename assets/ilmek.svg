@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="512" height="512">
+  <title>Ilmek</title>
+  <rect width="64" height="64" rx="15" fill="#131e2e"/>
+  <g fill="none" stroke="#68e8b9" stroke-width="6.2">
+    <path d="M18 50 27.899 40.101 M36.101 31.899 39.5 28.5 A10.606602 10.606602 0 1 0 24.5 28.5 L46 50"/>
+  </g>
+  <g fill="#68e8b9">
+    <circle cx="18" cy="50" r="5"/>
+    <circle cx="46" cy="50" r="5"/>
+  </g>
+</svg>

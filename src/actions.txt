@@ -1,0 +1,164 @@
+Changes|Status|git status --short --branch
+Changes|Unstaged diff|git diff
+Changes|Staged diff|git diff --cached
+Changes|Stage file|git add -- {File}
+Changes|Unstage file|git restore --staged -- {File}
+Changes|Stage all|git add -A
+Changes|Unstage all|git restore --staged .
+Changes|Discard unstaged file|git restore --worktree -- {File}
+Changes|Commit staged|git commit -m {Title} -m {Message}
+Changes|Commit all|git add -A ; git commit -m {Title} -m {Message}
+Changes|Commit and push all|git add -A ; git commit -m {Title} -m {Message} ; git push
+Changes|Amend staged|git commit --amend -m {Title} -m {Message}
+Changes|Sign off|git commit -s -m {Title} -m {Message}
+Changes|Signed commit|git commit -S -m {Title} -m {Message}
+Changes|Stash changes|git stash push -u -m {Title}
+Changes|List stashes|git stash list
+Changes|Show stash|git stash show -p {Stash}
+Changes|Apply stash|git stash apply {Stash}
+Changes|Pop stash|git stash pop {Stash}
+Changes|Drop stash|git stash drop {Stash}
+Changes|Branch from stash|git stash branch {Branch} {Stash}
+Branches|List branches|git branch -avv
+Branches|New branch|git switch -c {Branch}
+Branches|Branch from revision|git switch -c {Branch} {Revision}
+Branches|Switch branch|git switch {Branch}
+Branches|Track remote branch|git switch --track {Remote/branch}
+Branches|Publish branch|git push -u origin HEAD
+Branches|Rename current|git branch -m {Branch}
+Branches|Delete merged branch|git branch -d {Branch}
+Branches|Delete remote branch|git push {Remote} --delete {Branch}
+Branches|Set upstream|git branch --set-upstream-to {Remote/branch}
+Branches|Compare|git diff {Revision} HEAD
+Branches|Merge|git merge --no-edit {Revision}
+Branches|Squash merge|git merge --squash {Revision}
+Branches|Rebase|git rebase {Revision}
+Sync|Fetch|git fetch
+Sync|Fetch and prune|git fetch --all --prune
+Sync|Pull fast-forward|git pull --ff-only --no-rebase --no-autostash
+Sync|Pull with merge|git pull --no-rebase --no-edit
+Sync|Pull with rebase|git pull --rebase
+Sync|Pull with autostash|git pull --rebase --autostash
+Sync|Push commits|git push
+Sync|Push to remote|git push {Remote} {Branch}
+Sync|Incoming|git log --oneline HEAD..@{u}
+Sync|Outgoing|git log --oneline @{u}..HEAD
+History|Commit graph|git log --graph --decorate --oneline --all -200
+History|Inspect commit|git show {Revision}
+History|Search history|git log --oneline -100 --grep {Search}
+History|Compare revisions|git diff {From} {To}
+History|File history|git log --follow --oneline -- {File}
+History|Blame|git blame -- {File}
+History|Cherry-pick|git cherry-pick {Revision}
+History|Revert|git revert --no-edit {Revision}
+History|Checkout detached|git switch --detach {Revision}
+History|Soft reset|git reset --soft {Revision}
+History|Reflog|git reflog -100
+History|Apply patch|git apply {Patch}
+History|Check patch|git apply --check {Patch}
+Conflicts|List conflicts|git diff --name-only --diff-filter=U
+Conflicts|Continue merge|git merge --continue
+Conflicts|Abort merge|git merge --abort
+Conflicts|Continue rebase|git rebase --continue
+Conflicts|Abort rebase|git rebase --abort
+Conflicts|Continue cherry-pick|git cherry-pick --continue
+Conflicts|Abort cherry-pick|git cherry-pick --abort
+Conflicts|Accept deletion|git rm -- {File}
+Tags|List tags|git tag --sort=-creatordate
+Tags|Create tag|git tag {Tag}
+Tags|Annotated tag|git tag -a {Tag} -m {Title} {Revision}
+Tags|Signed tag|git tag -s {Tag} -m {Title}
+Tags|Push tag|git push origin {Tag}
+Tags|Push tags|git push --tags
+Tags|Delete local tag|git tag -d {Tag}
+Tags|Compare tags|git log --oneline {From}..{To}
+Remotes|List remotes|git remote -v
+Remotes|Add remote|git remote add {Remote} {URL}
+Remotes|Change URL|git remote set-url {Remote} {URL}
+Remotes|Rename remote|git remote rename {Remote} {Name}
+Remotes|Remove remote|git remote remove {Remote}
+Remotes|Set author|git config --local user.name {Name} ; git config --local user.email {Email}
+Advanced|Worktrees|git worktree list
+Advanced|Add worktree|git worktree add {Directory} {Branch}
+Advanced|Remove worktree|git worktree remove {Directory}
+Advanced|Submodules|git submodule status --recursive
+Advanced|Update submodules|git submodule update --init --recursive
+Advanced|Sync submodules|git submodule sync --recursive
+Advanced|LFS files|git lfs ls-files
+Advanced|LFS pull|git lfs pull
+Advanced|Track LFS|git lfs track {Pattern}
+Advanced|Sparse checkout|git sparse-checkout set --cone {Directory}
+Advanced|Disable sparse checkout|git sparse-checkout disable
+Advanced|Repository size|git count-objects -vH
+Advanced|Check integrity|git fsck
+Advanced|Maintenance|git maintenance run
+Advanced|Start bisect|git bisect start {Bad} {Good}
+Advanced|Mark good|git bisect good
+Advanced|Mark bad|git bisect bad
+Advanced|End bisect|git bisect reset
+GitHub|Account|gh api user --jq .login
+GitHub|Organizations|gh api user/orgs --jq .[].login
+GitHub|My repositories|gh repo list --limit 500
+GitHub|Organization repositories|gh repo list {Owner} --limit 500
+GitHub|Open on GitHub|gh repo view --web
+GitHub|Publish private repository|gh repo create {Owner/name} --private --source . --remote origin --push
+GitHub|Fork|gh repo fork --clone=false --remote=false
+Pull requests|List PRs|gh pr list
+Pull requests|PR details|gh pr view {Number} --comments
+Pull requests|PR diff|gh pr diff {Number}
+Pull requests|Checkout PR|gh pr checkout {Number}
+Pull requests|Create PR|gh pr create --base {Branch} --title {Title} --body {Message}
+Pull requests|Draft PR|gh pr create --draft --base {Branch} --title {Title} --body {Message}
+Pull requests|Comment|gh pr comment {Number} --body {Message}
+Pull requests|Approve|gh pr review {Number} --approve
+Pull requests|Request changes|gh pr review {Number} --request-changes --body {Message}
+Pull requests|Merge PR|gh pr merge {Number} --merge
+Pull requests|Squash PR|gh pr merge {Number} --squash
+Pull requests|Close PR|gh pr close {Number}
+Pull requests|Reopen PR|gh pr reopen {Number}
+Issues|List issues|gh issue list
+Issues|My issues|gh issue list --assignee @me
+Issues|View issue|gh issue view {Number} --comments
+Issues|New issue|gh issue create --title {Title} --body {Message}
+Issues|Edit issue|gh issue edit {Number} --title {Title} --body {Message}
+Issues|Add label|gh issue edit {Number} --add-label {Label}
+Issues|Comment on issue|gh issue comment {Number} --body {Message}
+Issues|Close issue|gh issue close {Number}
+Issues|Reopen issue|gh issue reopen {Number}
+Issues|Branch for issue|gh issue develop {Number} --checkout
+Actions|Runs|gh run list
+Actions|Failed logs|gh run view {Number} --log-failed
+Actions|Retry failed|gh run rerun {Number} --failed
+Actions|Workflows|gh workflow list
+Actions|Trigger workflow|gh workflow run {Workflow}
+Actions|Download artifacts|gh run download {Number} --dir {Directory}
+Releases|List releases|gh release list
+Releases|View release|gh release view {Tag}
+Releases|Draft release|gh release create {Tag} --draft --generate-notes --verify-tag
+Releases|Publish release|gh release create {Tag} --generate-notes --verify-tag
+Releases|Upload artifact|gh release upload {Tag} {File}
+Recovery|Restore file from revision|git restore --source {Revision} -- {File}
+Recovery|Create recovery branch|git branch {Branch} {Revision}
+Recovery|Rebase skip commit|git rebase --skip
+Recovery|Revert continue|git revert --continue
+Recovery|Revert abort|git revert --abort
+Recovery|Undo last commit and unstage|git reset --mixed HEAD~1
+Recovery|Push rewritten branch with lease|git push --force-with-lease {Remote} HEAD:{Branch}
+Recovery|Recover stash file|git restore --source {Stash} -- {File}
+Recovery|Inspect ignored files|git status --ignored --short
+Recovery|Preview cleanup|git clean -nd
+Recovery|Inspect hooks location|git rev-parse --git-path hooks
+Recovery|List merged branches|git branch --merged
+Recovery|List unmerged branches|git branch --no-merged
+Recovery|Latest branch activity|git branch -avv --sort=-committerdate
+Recovery|Remove remote tag|git push {Remote} --delete refs/tags/{Tag}
+Recovery|Compare stash|git diff {Stash}
+Recovery|Stash one file|git stash push -m {Title} -- {File}
+Recovery|Repository author|git config --get user.name
+Recovery|Generate changelog|git log --oneline {From}..{To}
+Recovery|Create patch|git format-patch -1 {Revision}
+Recovery|View workflows|gh workflow list
+Recovery|Review requests|gh pr list --search review-requested:@me
+Recovery|Assign reviewer|gh pr edit {Number} --add-reviewer {Username}
+Recovery|Rebase PR|gh pr merge {Number} --rebase
+Recovery|Create prerelease|gh release create {Tag} --prerelease --generate-notes --verify-tag

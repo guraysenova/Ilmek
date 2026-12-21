@@ -1,0 +1,13 @@
+/target
+/.cargo-local
+/.rustup-local
+/rustup-init.sh
+/dist
+
+.DS_Store
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.minisign.key

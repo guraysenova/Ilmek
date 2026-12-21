@@ -1,0 +1,17 @@
+# Ilmek
+
+> Ilmek is an MIT-licensed desktop Git GUI written in Rust and egui for Windows, macOS and Linux. It manages multiple local repositories, including projects on different Git hosts.
+
+## Using Ilmek
+
+- [Overview and quick start](README.md) — install from source, compare capabilities and understand bulk Git actions
+- [User guide](docs/user-guide.md) — recursive discovery, categories, batch fetch, pull and push, line staging, graphical history, branch merges, tray controls and automation
+- [Hosting providers](docs/providers.md) — GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo, Codeberg, self-hosted accounts and generic Git URLs
+- [AI and MCP](docs/ai.md) — opt-in local and remote models, privacy, stdio setup and six read-only tools
+
+## Contributing
+
+- [Agent instructions](AGENTS.md) — source map, invariants, testing and safe handoff
+- [Contributor guide](CONTRIBUTING.md) — development environment, regression tests and pull requests
+- [License](LICENSE) — MIT for Ilmek
+- [Vendored eframe changes](vendor/eframe/LOCAL-CHANGES.md) — patch rationale and third-party licensing

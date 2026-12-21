@@ -1,0 +1,55 @@
+name: Ilmek desktop builds
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+env:
+  ILMEK_RELEASE_REPO: ${{ github.repository }}
+  ILMEK_PUBLIC_KEY: ${{ vars.ILMEK_PUBLIC_KEY }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        name: Validate public documentation and site
+        run: python3 scripts/test-site.py
+      - run: rustup update stable
+      - run: cargo test --release --locked
+      - if: runner.os == 'Linux'
+        name: Check provider HTTPS transport
+        run: |
+          binary=$(cargo test --release --locked --no-run --message-format=json | python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("profile",{}).get("test") and m.get("executable") and m["target"]["name"]=="ilmek"))')
+          python3 scripts/test-provider-http.py "$binary"
+      - run: cargo build --release --locked
+      - if: runner.os == 'macOS'
+        run: |
+          sh scripts/package-mac.sh
+          hdiutil create -srcfolder "dist/Ilmek.app" -volname "Ilmek" -format UDZO dist/Ilmek-macOS.dmg
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          sh scripts/package-linux.sh
+      - if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/ilmek.exe dist/Ilmek-Windows-x64.exe
+          Compress-Archive -Path target/release/ilmek.exe, LICENSE, vendor/eframe/LICENSE-APACHE, vendor/eframe/LOCAL-CHANGES.md -DestinationPath dist/Ilmek-Windows-x64.zip
+          dotnet tool install --global wix --version 5.0.2
+          wix build scripts/windows.wxs -arch x64 -o dist/Ilmek-Windows-x64.msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ilmek-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.tar.gz
+            dist/*.msi
+            dist/*.dmg
+            dist/*.rpm
+            dist/*.deb
+            dist/*.AppImage
