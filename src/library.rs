@@ -140,11 +140,13 @@ fn index_copies(
     roots: BTreeSet<PathBuf>,
     mut paths: BTreeSet<PathBuf>,
     exclude: String,
+    ignored: BTreeSet<PathBuf>,
     workers: usize,
     profile: Option<providers::Profile>,
 ) -> Copies {
+    paths.retain(|p| !repositories::ignored(p, &ignored));
     for root in roots {
-        paths.extend(scan_root(root, &exclude).0);
+        paths.extend(scan_root(root, &exclude, &ignored).0);
     }
     let copies = std::sync::Mutex::new(Copies::new());
     tools::pool(
@@ -194,15 +196,19 @@ impl Dashboard {
         );
         paths.extend(self.desk.browser.local.values().flatten().cloned());
         let excluded = self.settings.prefs.excluded.clone();
+        let ignored = self.settings.ignored.clone();
         let workers = self.workers();
         let profile = self.settings.prefs.providers.current().cloned();
         thread::spawn(move || {
             let _ = tx.send(Event::LocalCopies(index_copies(
-                roots, paths, excluded, workers, profile,
+                roots, paths, excluded, ignored, workers, profile,
             )));
         });
     }
     fn include_copy(&mut self, path: &Path) {
+        if repositories::ignored(path, &self.settings.ignored) {
+            return;
+        }
         if !self.repos.iter().any(|p| p == path) {
             register(&mut self.settings, path.to_owned(), None);
             self.repos.push(path.to_owned());
@@ -1192,10 +1198,20 @@ mod copy_tests {
             ],
         )
         .unwrap();
+        let ignored = index_copies(
+            BTreeSet::from([root.join("projects"), a.clone()]),
+            BTreeSet::from([a.clone()]),
+            String::new(),
+            BTreeSet::from([root.join("projects/team")]),
+            2,
+            None,
+        );
+        assert!(ignored.is_empty());
         let copies = index_copies(
             BTreeSet::from([root.join("projects"), root.join("other")]),
             BTreeSet::new(),
             String::new(),
+            BTreeSet::new(),
             2,
             None,
         );

@@ -442,6 +442,29 @@ impl Dashboard {
                 ui.close_menu()
             }
         }
+        ui.separator();
+        if ui
+            .button("Remove from list")
+            .on_hover_text("Hide until the next scan. Files stay on disk.")
+            .clicked()
+        {
+            self.repos.retain(|r| r != p);
+            ui.close_menu();
+        }
+        if ui
+            .button("Ignore repository")
+            .on_hover_text(
+                "Skip this folder and nested repositories until restored in Workspace settings.",
+            )
+            .clicked()
+        {
+            self.ignore_folder(p.to_owned());
+            ui.close_menu();
+        }
+        if ui.button("Delete local repository…").clicked() {
+            self.preview_delete(p.to_owned());
+            ui.close_menu();
+        }
     }
     pub fn rows(&mut self, ui: &mut Ui, visible: &[PathBuf], unlocked: bool) {
         if visible.is_empty() {

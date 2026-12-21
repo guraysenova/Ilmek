@@ -75,6 +75,14 @@ In a repository, append actions to a saved workflow. Check target repositories a
 
 Open a repository and select **Pull requests**, **Issues**, **Actions** or **Releases** to load up to 60 GitHub records. Expand a card, choose an action, fill any remaining fields and review the resulting command. Requires authenticated GitHub CLI.
 
+## Remove, ignore or delete a repository
+
+Right-click the repository name in the workspace list.
+
+- **Remove from list** hides this row until the next scan. Files, checked state and category memberships stay intact.
+- **Ignore repository** saves its folder in **Settings → Workspace → Ignored repositories and folders**. Scans skip the folder and every repository beneath it, even across restarts. Use **Ignore folder…** there to skip a whole parent directory. **Unignore** rescans without fetching. If a parent is still ignored, its children stay hidden.
+- **Delete local repository…** previews the path, current commit and Git status before asking to move the entire local folder to Trash or the Recycle Bin. This includes untracked files, ignored files, nested repositories and unpublished history. Check the folder for files Git does not list. The remote is unchanged. Linked worktrees are excluded.
+
 ## Signed update publishing
 
 For a manual check, enter the repository that hosts releases under **Settings → Updates**. The check uses curl to read the latest public release. It needs no signing key. A check alone leaves the installed files unchanged.

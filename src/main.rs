@@ -9,6 +9,7 @@ mod interface;
 mod library;
 mod mcp;
 mod providers;
+mod repositories;
 mod review;
 mod startup;
 mod studio;
@@ -43,6 +44,7 @@ struct Settings {
     main: Defaults,
     root: Option<PathBuf>,
     selected: BTreeSet<PathBuf>,
+    ignored: BTreeSet<PathBuf>,
 }
 fn config() -> PathBuf {
     settings_path(&dirs::config_dir().expect("No config directory"))
@@ -75,13 +77,16 @@ fn valid(p: &Path) -> bool {
 }
 #[cfg(test)]
 fn scan(root: PathBuf) -> (Vec<PathBuf>, usize) {
-    scan_root(root, "")
+    scan_root(root, "", &BTreeSet::new())
 }
-fn scan_root(root: PathBuf, exclude: &str) -> (Vec<PathBuf>, usize) {
+fn scan_root(root: PathBuf, exclude: &str, ignored: &BTreeSet<PathBuf>) -> (Vec<PathBuf>, usize) {
     let mut stack = vec![root];
     let mut list = vec![];
     let mut skipped = 0;
     while let Some(p) = stack.pop() {
+        if repositories::ignored(&p, ignored) {
+            continue;
+        }
         if p.join(".git").exists() {
             if valid(&p) {
                 list.push(p.clone())
@@ -325,6 +330,8 @@ fn show_status(ui: &mut egui::Ui, status: Option<&Result<RepoStatus, String>>) {
 }
 
 enum Event {
+    DeletePreview(Result<repositories::Preview, String>),
+    Deleted(Result<PathBuf, String>),
     Catalog(Result<providers::Catalog, String>),
     ProviderReviews(Result<Vec<providers::Card>, String>),
     Cards(Result<Vec<serde_json::Value>, String>),
@@ -343,6 +350,7 @@ enum Event {
 }
 #[derive(Default)]
 struct Dashboard {
+    deletion: Option<repositories::Preview>,
     providers: providers::Session,
     assistant: assistant::Assistant,
     tray_background: bool,
@@ -391,13 +399,14 @@ impl Dashboard {
         roots.insert(root);
         let background = self.tray_background;
         let exclude = self.settings.prefs.excluded.clone();
+        let ignored = self.settings.ignored.clone();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         thread::spawn(move || {
             let mut list = vec![];
             let mut n = 0;
             for root in roots {
-                let (mut found, skipped) = scan_root(root, &exclude);
+                let (mut found, skipped) = scan_root(root, &exclude, &ignored);
                 list.append(&mut found);
                 n += skipped
             }
@@ -545,6 +554,21 @@ impl Dashboard {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
+                Ok(Event::DeletePreview(result)) => {
+                    self.status.clear();
+                    match result {
+                        Ok(preview) => self.deletion = Some(preview),
+                        Err(e) => self.error = e,
+                    }
+                }
+                Ok(Event::Deleted(result)) => match result {
+                    Ok(path) => {
+                        self.forget_tree(&path);
+                        self.persist();
+                        self.status = format!("Sent {} to Trash", path.display());
+                    }
+                    Err(e) => self.error = e,
+                },
                 Ok(Event::Cards(result)) => match result {
                     Ok(rows) => self.studio.github.extend(rows),
                     Err(e) => self.error = e,
@@ -594,6 +618,10 @@ impl Dashboard {
                     self.desk.browser.indexed(local, &mut self.desk.remote)
                 }
                 Ok(Event::Created(path, category)) => {
+                    if repositories::ignored(&path, &self.settings.ignored) {
+                        self.desk.browser.bulk = false;
+                        continue;
+                    }
                     if let Some(key) = self.desk.browser.single.clone().or_else(|| {
                         self.desk
                             .remote
@@ -727,6 +755,9 @@ const GREEN: Color32 = Color32::from_rgb(107, 225, 181);
 impl eframe::App for Dashboard {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll(ctx);
+        if self.deletion.is_some() {
+            self.delete_dialog(ctx);
+        }
         if self.rx.is_none() && self.desk.discover {
             self.desk.discover = false;
             if self.results.values().any(|r| r.0) {
@@ -734,6 +765,7 @@ impl eframe::App for Dashboard {
             }
         }
         let unlocked = self.rx.is_none()
+            && self.deletion.is_none()
             && self.confirm.is_none()
             && self.desk.pending.is_empty()
             && self.desk.conflict.is_none();

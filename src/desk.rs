@@ -595,7 +595,7 @@ impl Dashboard {
                         "Automation"=>"remote minutes concurrent focus performance refresh",
                         "AI"=>"ollama llm assistant inference prompt",
                         "Updates"=>"key minisign github version",
-                        "Workspace"=>"root discovery repository path folder",
+                        "Workspace"=>"root discovery repository path folder ignore unignore ignored",
                         "Backup"=>"json replace",
                         _=>"automation timer"
                     };
@@ -756,6 +756,9 @@ impl Dashboard {
             });
             keep
         });
+        ui.separator();
+        self.ignored_folders(ui);
+        let prefs = &mut self.settings.prefs;
         ui.separator();
         ui.strong("Discovery");
         ui.label("Skip directories named (comma separated)");
@@ -2025,7 +2028,10 @@ mod tests {
         run("git merge --continue");
         assert_eq!(fs::read_to_string(file).unwrap(), "main\nfeature\n");
         run("git init nested");
-        assert_eq!(scan_root(p.clone(), "nested").0, vec![p.clone()]);
+        assert_eq!(
+            scan_root(p.clone(), "nested", &BTreeSet::new()).0,
+            vec![p.clone()]
+        );
         fs::remove_dir_all(p).unwrap()
     }
 }
