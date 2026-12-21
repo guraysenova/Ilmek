@@ -44,7 +44,7 @@ Expand **Commit defaults** in each view to set independent defaults. All actions
 
 With stable Rust and Cargo installed, run `cargo test --release --locked` and `cargo build --release --locked`. The executable is in target/release. On macOS run `sh scripts/package-mac.sh` to create an ad hoc signed app and zip. [GitHub Actions](../.github/workflows/desktop-build.yml) tests and packages each branch push, pull request and manual run. Download the artifacts from the run page.
 
-Pushing a tag matching the Cargo.toml version (for example `v0.1.0`) also prepares a draft GitHub release with all nine packages and SHA256SUMS. Review the packages and release notes before publishing. The workflow does not sign updates or notarize the macOS app.
+Pushing a tag matching the Cargo.toml version (for example `v0.1.0`) also prepares a draft GitHub release with all nine packages and SHA256SUMS. For `v0.1.1`, the workflow publishes automatically after all builds and uploads succeed. Other tags require manual publication. The workflow does not sign updates or notarize the macOS app.
 
 ## GitHub HTTPS sign-in
 
@@ -91,7 +91,7 @@ For a manual check, enter the repository that hosts releases under **Settings â†
 
 Automatic updates default to off. Use a trusted GitHub owner/repository and the base64 line of the publisher's Minisign public key under **Settings â†’ Updates**. The app checks the latest GitHub release on startup and daily when enabled. The check uses the installed GitHub CLI. Only a newer semantic version with a verified signature and matching signed repository, tag and asset name is eligible. An update replaces the writable executable on disk. Restart to use it. Use your package manager for system-owned installs. Publisher signing of macOS executables and the matching bundle is required to preserve a valid distribution signature.
 
-After building all three targets, run `sh scripts/sign-updates.sh OWNER/REPO vX.Y.Z /path/to/minisign.key` using the release version in Cargo.toml. Attach all six files from dist/updates to the matching release. Keep the private key outside the project. No release is published by the build.
+After building all three targets, run `sh scripts/sign-updates.sh OWNER/REPO vX.Y.Z /path/to/minisign.key` using the release version in Cargo.toml. Attach all six files from dist/updates to the matching release. Keep the private key outside the project. The update signing script does not publish releases.
 
 ## Single-repository workflow
 
