@@ -4,6 +4,11 @@
 
 # Ilmek — a Git GUI for multiple repositories
 
+[![Desktop builds](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml/badge.svg?branch=main)](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml)
+[![Latest release](https://img.shields.io/github/v/release/guraysenova/Ilmek?label=latest%20release)](https://github.com/guraysenova/Ilmek/releases/latest)
+[![Release downloads](https://img.shields.io/github/downloads/guraysenova/Ilmek/total)](https://github.com/guraysenova/Ilmek/releases)
+[![License](https://img.shields.io/github/license/guraysenova/Ilmek)](LICENSE)
+
 **Pull all your projects, push a selected few, and see what changed across your workspace.**
 
 Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built with Rust and egui. Point it at a folder and it finds the Git repositories inside. See the current branch, changed files and incoming and outgoing commits for each project in one view.
@@ -62,6 +67,15 @@ cargo run --locked --release
 No hosting account is required to work with local repositories. Configure Git credentials and upstream branches before syncing. Provider browsing, update checks and optional model requests use curl. The GitHub CLI enables device sign-in and advanced GitHub operations.
 
 ## Hosting accounts and self-hosted Git servers
+
+**Using a custom Git server?** If you already have a local clone, add its parent folder and refresh. To browse several repositories, open **Hosting → Accounts → Add account → Generic Git**, name the collection and paste one clone URL per line.
+
+```text
+ssh://git@git.example.org:2222/team/api.git
+https://git.example.org/team/web.git
+```
+
+Choose **Save & browse**. Ilmek uses your SSH setup or Git credential helper for cloning, fetching, pulling and pushing. Keep passwords and tokens out of the URLs. Generic Git uses your list for discovery and has no pull request or issue browser.
 
 Connect multiple accounts in **Hosting → Accounts**. Browse GitHub, GitHub Enterprise, GitLab, Bitbucket Cloud, Bitbucket Data Center, Azure DevOps, Gitea, Forgejo and Codeberg. Filter by clone status, assign existing copies to categories and remember destinations per account and namespace.
 

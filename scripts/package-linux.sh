@@ -3,6 +3,7 @@ set -eu
 version=${ILMEK_VERSION:-$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)}
 mkdir -p dist
 stage=$(mktemp -d)
+chmod 755 "$stage"
 install -Dm755 target/release/ilmek "$stage/usr/bin/ilmek"
 mkdir -p "$stage/usr/share/applications"
 cat > "$stage/usr/share/applications/ilmek.desktop" <<'END'
@@ -52,7 +53,8 @@ END
 rpmbuild -bb "$HOME/rpmbuild/SPECS/ilmek.spec"
 cp "$HOME"/rpmbuild/RPMS/x86_64/ilmek-"$version"-*.rpm dist/Ilmek-Linux-x64.rpm
 cp "$stage/usr/share/applications/ilmek.desktop" "$stage/"
-cp "$stage/usr/share/icons/hicolor/scalable/apps/ilmek.svg" "$stage/"
+cp assets/ilmek-512.png "$stage/ilmek.png"
+ln -s ilmek.png "$stage/.DirIcon"
 ln -s usr/bin/ilmek "$stage/AppRun"
 curl -fsSL https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
 chmod +x "$RUNNER_TEMP/appimagetool"
