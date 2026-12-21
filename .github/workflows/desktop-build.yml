@@ -50,10 +50,15 @@ jobs:
       - run: cargo build --release --locked
       - if: runner.os == 'macOS'
         run: |
-          rustup target add x86_64-apple-darwin aarch64-apple-darwin
-          cargo build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
-          lipo -create target/{x86_64,aarch64}-apple-darwin/release/ilmek -output universal
-          lipo -verify_arch x86_64 arm64 universal
+          case "$(uname -m)" in
+            arm64) other=x86_64-apple-darwin ;;
+            x86_64) other=aarch64-apple-darwin ;;
+            *) exit 1 ;;
+          esac
+          rustup target add "$other"
+          cargo build --locked --release --target "$other"
+          lipo -create target/release/ilmek "target/$other/release/ilmek" -output universal
+          lipo universal -verify_arch x86_64 arm64
           sh scripts/package-mac.sh universal
           codesign --verify --strict dist/Ilmek.app
           test "$(plutil -extract CFBundleShortVersionString raw dist/Ilmek.app/Contents/Info.plist)" = "$ILMEK_VERSION"
