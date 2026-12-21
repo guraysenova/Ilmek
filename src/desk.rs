@@ -444,7 +444,7 @@ impl Dashboard {
         ui.horizontal_wrapped(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut prefs.query)
-                    .hint_text("Find repository or branch")
+                    .hint_text("Search repositories or branches")
                     .desired_width(200.)
                     .margin(egui::Margin::symmetric(9, 6)),
             );
@@ -453,7 +453,9 @@ impl Dashboard {
                 self.nav.focus = false
             }
             dirty |= search.changed();
-            if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if (!prefs.query.is_empty() && ui.small_button("Clear search").clicked())
+                || (search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+            {
                 prefs.query.clear();
                 dirty = true
             }
@@ -512,6 +514,8 @@ impl Dashboard {
             visible.retain(|p| self.settings.selected.contains(p))
         }
         if !self.editing {
+            let query = prefs.query.to_lowercase();
+            let terms: Vec<_> = query.split_whitespace().collect();
             visible.retain(|p| {
                 let info = self.details.get(p).and_then(|r| r.as_ref().ok());
                 matches_filter(
@@ -519,9 +523,13 @@ impl Dashboard {
                     info,
                     prefs.favorites.contains(p),
                     self.results.get(p).is_some_and(|r| !r.0),
-                ) && format!("{} {}", p.display(), info.map_or("", |i| &i.branch))
-                    .to_lowercase()
-                    .contains(&prefs.query.to_lowercase())
+                ) && (terms.is_empty() || {
+                    let path = p.to_string_lossy().to_lowercase();
+                    let branch = info.map(|i| i.branch.to_lowercase()).unwrap_or_default();
+                    terms
+                        .iter()
+                        .all(|term| path.contains(term) || branch.contains(term))
+                })
             });
             let l = &prefs.options.layout;
             match l.sort.as_str() {
@@ -1905,6 +1913,52 @@ mod tests {
         assert_eq!(s.categories[0].defaults.title, "a");
         assert!(s.selected.contains(Path::new("project")));
         assert!(s.prefs.roots.is_empty())
+    }
+    #[test]
+    fn repository_search_filters_visible_rows_without_losing_checks() {
+        let mut app = Dashboard::default();
+        let api = PathBuf::from("team/API");
+        let web = PathBuf::from("team/web");
+        app.settings.selected.extend([api.clone(), web.clone()]);
+        app.details.insert(
+            api.clone(),
+            Ok(RepoStatus {
+                branch: "feature/login".into(),
+                ..Default::default()
+            }),
+        );
+        let ctx = egui::Context::default();
+        for (query, expected) in [
+            ("  LOGIN   api ", vec![api.clone()]),
+            ("WEB", vec![web.clone()]),
+            ("team missing", vec![]),
+            ("   ", vec![api.clone(), web.clone()]),
+        ] {
+            app.settings.prefs.query = query.into();
+            for width in [340., 960.] {
+                ctx.set_visuals(if width < 400. {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut visible = vec![api.clone(), web.clone()];
+                        app.filters(ui, &mut visible);
+                        assert_eq!(visible, expected);
+                        assert!(ui.min_rect().width() <= ui.max_rect().width() + 1.);
+                    });
+                });
+                assert_eq!(app.settings.selected.len(), 2);
+            }
+        }
     }
     #[test]
     fn sync_and_filter() {

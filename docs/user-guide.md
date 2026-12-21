@@ -2,7 +2,7 @@
 
 ## Getting around
 
-Pick a parent folder and use the sidebar to jump to local changes, favorites, incoming commits, or conflicts. Click a column heading to sort and click again to reverse. Search by branch or path with Ctrl/Cmd+F. Ctrl/Cmd+R rescans and fetches.
+Pick a parent folder and use the sidebar to jump to local changes, favorites, incoming commits, or conflicts. Click a column heading to sort and click again to reverse. Press Ctrl/Cmd+F to search as you type. Every word must match the repository name, path or branch, in any order and ignoring case. For example, `api login` finds `team/api` on `feature/login`. **Clear search** keeps your other filters and checked rows. Ctrl/Cmd+R rescans and fetches.
 
 - Click a repository name to work on it, or use its three-dot menu for quick actions. Right-clicking the name opens the same menu.
 - Shift-click checkboxes to select a range. Use **Checked only** to inspect your selection. Hidden checks stay saved and are excluded from list actions.
