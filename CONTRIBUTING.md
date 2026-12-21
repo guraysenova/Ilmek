@@ -32,6 +32,8 @@ python3 scripts/test-provider-http.py "$binary"
 
 On other shells, pass the test executable printed by `cargo test --locked --release --no-run` to the Python script. For changes to native behavior, check the relevant operating system and note any gaps. Cross-compiling checks a build but cannot verify tray behavior or desktop notifications.
 
+On a Windows desktop, run `cargo run --locked --release --example tray-redraw` to check the hidden window event loop. The test window hides, reappears, hides again and exits. A timeout indicates that a tray command could stall while the window is hidden.
+
 ## Submit a change
 
 - Keep the patch focused and include a regression test or reproduction steps. Explain any Git operations that can change the working tree, index or remote.

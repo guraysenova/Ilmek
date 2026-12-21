@@ -332,7 +332,8 @@ impl Dashboard {
     pub fn tick(&mut self, ctx: &egui::Context, free: bool) {
         self.tray_tick(ctx, free);
         self.updates_tick(ctx);
-        if !free
+        if self.studio.quit
+            || !free
             || self.rx.is_some()
             || self.editing
             || self.settings.prefs.options.schedules.is_empty()

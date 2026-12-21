@@ -68,6 +68,8 @@ fn with_event_loop<R>(
 /// some events, but otherwise forwards events to the [`WinitApp`].
 struct WinitAppWrapper<T: WinitApp> {
     windows_next_repaint_times: HashMap<WindowId, Instant>,
+    #[cfg(target_os = "windows")]
+    hidden_redraws: Vec<WindowId>,
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -77,6 +79,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
+            #[cfg(target_os = "windows")]
+            hidden_redraws: Vec::new(),
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -180,6 +184,15 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 
                 if let Some(window) = self.winit_app.window(*window_id) {
                     log::trace!("request_redraw for {window_id:?}");
+                    // A hidden Win32 window may never receive WM_PAINT. Service the
+                    // request on this event loop without making the window visible.
+                    #[cfg(target_os = "windows")]
+                    if window.is_visible() == Some(false) {
+                        if !self.hidden_redraws.contains(window_id) {
+                            self.hidden_redraws.push(*window_id);
+                        }
+                        return false;
+                    }
                     window.request_redraw();
                 } else {
                     log::trace!("No window found for {window_id:?}");
@@ -195,6 +208,21 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 }
 
 impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
+    #[cfg(target_os = "windows")]
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.hidden_redraws.is_empty() || event_loop.exiting() {
+            return;
+        }
+        event_loop_context::with_event_loop_context(event_loop, move || {
+            for id in std::mem::take(&mut self.hidden_redraws) {
+                if self.winit_app.window(id).is_some() {
+                    let result = self.winit_app.run_ui_and_paint(event_loop, id);
+                    self.handle_event_result(event_loop, result);
+                }
+            }
+        });
+    }
+
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         profiling::scope!("Event::Suspended");
 

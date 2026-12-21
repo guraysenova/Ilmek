@@ -405,7 +405,18 @@ impl Dashboard {
         self.settings.prefs.filter = filter.into();
         true
     }
+    fn finish_quit(&mut self, ctx: &egui::Context) {
+        if self.rx.is_none() && self.studio.update_rx.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.status = "Quitting after current operations finish…".into();
+        }
+    }
     pub fn tray_tick(&mut self, ctx: &egui::Context, free: bool) {
+        if self.studio.quit {
+            self.finish_quit(ctx);
+            return;
+        }
         if instance::take_show(ctx) {
             show(ctx);
         }
@@ -447,10 +458,11 @@ impl Dashboard {
         if action == "quit" {
             self.studio.quit = true;
         }
-        if self.studio.quit && self.rx.is_none() && self.studio.update_rx.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+        if self.studio.quit {
+            self.finish_quit(ctx);
+            return;
         }
-        if !self.studio.quit && opts.hide_close && ctx.input(|i| i.viewport().close_requested()) {
+        if opts.hide_close && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false))
         }
@@ -892,6 +904,29 @@ fn close_defaults_and_explicit_preferences() {
     assert!(!saved.tray && !saved.hide_close);
     saved.configure_tray(true);
     assert!(saved.tray && !saved.hide_close);
+}
+
+#[test]
+fn explicit_quit_works_without_a_tray_and_waits_for_active_work() {
+    let ctx = egui::Context::default();
+    let mut app = Dashboard::default();
+    app.studio.quit = true;
+    let (_tx, rx) = channel();
+    app.rx = Some(rx);
+    for busy in [true, false] {
+        if !busy {
+            app.rx = None;
+        }
+        let frame = ctx.run(Default::default(), |ctx| app.tray_tick(ctx, !busy));
+        assert_eq!(
+            frame
+                .viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .any(|c| matches!(c, egui::ViewportCommand::Close)),
+            !busy
+        );
+    }
 }
 
 #[test]

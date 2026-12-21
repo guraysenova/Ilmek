@@ -105,7 +105,7 @@ Stashes, Tags and Remotes provide contextual actions that prefill command forms.
 
 ## Ilmek menu
 
-The tray is enabled by default. Right-click the Ilmek icon in the macOS menu bar, Windows notification area or a Linux StatusNotifierItem host. **Pull all** immediately pulls every discovered repository, regardless of filters or checks. **Pull all by category** targets discovered members of the chosen category. Both use fast-forward only, with no automatic stashing. A busy dashboard skips new tray pulls. Under **Settings → Tray & startup**, turn off **Close window to tray** to exit on close. Use **Show Ilmek** to reopen it or **Quit Ilmek** to exit.
+The tray is enabled by default. Right-click the Ilmek icon in the macOS menu bar, Windows notification area or a Linux StatusNotifierItem host. **Pull all** immediately pulls every discovered repository, regardless of filters or checks. **Pull all by category** targets discovered members of the chosen category. Both use fast-forward only, with no automatic stashing. A busy dashboard skips new tray pulls. Under **Settings → Tray & startup**, turn off **Close window to tray** to exit on close. Use **Show Ilmek** to reopen it. Choose **Manage → Quit Ilmek** in the window or **Quit Ilmek** in the tray to exit after active operations finish.
 
 **Launch at login · tray only** is off by default. Enable it from the installed app to register the current executable for your account. Turn it off before moving or deleting the app. Linux needs X11 or XWayland for window hiding. If tray creation fails, the dashboard opens so you can recover.
 

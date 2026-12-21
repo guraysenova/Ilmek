@@ -818,7 +818,10 @@ impl eframe::App for Dashboard {
             });
         }
         self.tick(ctx, unlocked);
-        self.schedule(ctx, unlocked && self.rx.is_none());
+        if !self.studio.quit {
+            self.schedule(ctx, unlocked && self.rx.is_none());
+        }
+        let unlocked = unlocked && !self.studio.quit;
         let layout = self.settings.prefs.options.layout.clone();
         let zoom = if layout.scale == 0 {
             1.

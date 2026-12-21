@@ -198,6 +198,12 @@ impl Dashboard {
                                         self.nav.help = true;
                                         ui.close_menu()
                                     }
+                                    ui.separator();
+                                    if ui.button("Quit Ilmek").clicked() {
+                                        self.studio.quit = true;
+                                        ui.close_menu();
+                                        ui.ctx().request_repaint();
+                                    }
                                 }
                             });
                         }
