@@ -19,7 +19,7 @@ Ilmek is a Rust desktop Git client for Windows, macOS and Linux. Keep the common
 | Hosting, authentication, credentials | `src/providers.rs`, `src/askpass.rs`, `src/tools.rs`, [provider guide](docs/providers.md) |
 | Scheduling, tray, notifications, startup, single instance | `src/studio.rs`, `src/tray.rs`, `src/notifications.m`, `src/startup.rs`, `src/instance.rs` |
 | Optional AI requests and read-only MCP server | `src/assistant.rs`, `src/mcp.rs`, [AI guide](docs/ai.md) |
-| Icons, native packages, release checks | `assets/`, `scripts/`, `build.rs`, `.github/desktop-build.yml` |
+| Icons, native packages, release checks | `assets/`, `scripts/`, `build.rs`, `.github/workflows/desktop-build.yml` |
 
 ## Behavior to preserve
 

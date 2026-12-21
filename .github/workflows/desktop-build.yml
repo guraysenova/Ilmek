@@ -1,0 +1,112 @@
+name: Ilmek desktop builds
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  ILMEK_RELEASE_REPO: ${{ github.repository }}
+  ILMEK_PUBLIC_KEY: ${{ vars.ILMEK_PUBLIC_KEY }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read package version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["version"])')
+          echo "ILMEK_VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
+            exit 1
+          fi
+      - if: runner.os == 'Linux'
+        name: Validate public documentation and site
+        run: python3 scripts/test-site.py
+      - run: rustup update stable
+      - if: runner.os == 'Linux'
+        run: |
+          cargo fmt --check
+          cargo test --locked --release assistant::tests::mock_model -- --ignored --exact
+      - run: cargo test --release --locked
+      - if: runner.os == 'Linux'
+        name: Check provider HTTPS transport
+        run: |
+          binary=$(cargo test --release --locked --no-run --message-format=json | python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("profile",{}).get("test") and m.get("executable") and m["target"]["name"]=="ilmek"))')
+          python3 scripts/test-provider-http.py "$binary"
+      - run: cargo build --release --locked
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin --target aarch64-apple-darwin
+          lipo -create target/{x86_64,aarch64}-apple-darwin/release/ilmek -output universal
+          lipo -verify_arch x86_64 arm64 universal
+          sh scripts/package-mac.sh universal
+          codesign --verify --strict dist/Ilmek.app
+          test "$(plutil -extract CFBundleShortVersionString raw dist/Ilmek.app/Contents/Info.plist)" = "$ILMEK_VERSION"
+          hdiutil create -srcfolder "dist/Ilmek.app" -volname "Ilmek" -format UDZO dist/Ilmek-macOS.dmg
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          sh scripts/package-linux.sh
+          test "$(dpkg-deb -f dist/Ilmek-Linux-x64.deb Version)" = "$ILMEK_VERSION"
+          test "$(rpm -qp --queryformat '%{VERSION}' dist/Ilmek-Linux-x64.rpm)" = "$ILMEK_VERSION"
+      - if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory dist
+          Copy-Item target/release/ilmek.exe dist/Ilmek-Windows-x64.exe
+          Compress-Archive -Path target/release/ilmek.exe, LICENSE, vendor/eframe/LICENSE-APACHE, vendor/eframe/LOCAL-CHANGES.md -DestinationPath dist/Ilmek-Windows-x64.zip
+          dotnet tool install --global wix --version 5.0.2
+          wix build scripts/windows.wxs -d "Version=$env:ILMEK_VERSION" -arch x64 -o dist/Ilmek-Windows-x64.msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ilmek-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: error
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.tar.gz
+            dist/*.msi
+            dist/*.dmg
+            dist/*.rpm
+            dist/*.deb
+            dist/*.AppImage
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Ilmek-*
+          merge-multiple: true
+          path: dist
+      - name: Verify packages and create a draft release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=(Ilmek-Windows-x64.{exe,zip,msi} Ilmek-macOS.{zip,dmg} Ilmek-Linux-x64.{tar.gz,deb,rpm,AppImage})
+          for file in "${files[@]}"; do
+            test -s "$file" || { echo "Missing $file"; exit 1; }
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft --generate-notes --title "Ilmek $GITHUB_REF_NAME" "${files[@]}" SHA256SUMS

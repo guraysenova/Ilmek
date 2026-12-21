@@ -40,7 +40,9 @@ Expand **Commit defaults** in each view to set independent defaults. All actions
 
 ## Build
 
-With stable Rust and Cargo installed, run `cargo test --release --locked` and `cargo build --release --locked`. The executable is in target/release. On macOS run `sh scripts/package-mac.sh` to create an ad hoc signed app and zip. The desktop build template in `.github/desktop-build.yml` can be enabled by moving it to `.github/workflows/build.yml` with GitHub workflow permissions. It builds native artifacts for Linux, Windows and macOS.
+With stable Rust and Cargo installed, run `cargo test --release --locked` and `cargo build --release --locked`. The executable is in target/release. On macOS run `sh scripts/package-mac.sh` to create an ad hoc signed app and zip. [GitHub Actions](../.github/workflows/desktop-build.yml) tests and packages each branch push, pull request and manual run. Download the artifacts from the run page.
+
+Pushing a tag matching the Cargo.toml version (for example `v0.1.0`) also prepares a draft GitHub release with all nine packages and SHA256SUMS. Review the packages and release notes before publishing. The workflow does not sign updates or notarize the macOS app.
 
 ## GitHub HTTPS sign-in
 

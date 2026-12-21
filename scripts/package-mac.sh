@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
+version=${ILMEK_VERSION:-$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)}
 app="dist/Ilmek.app"
 mkdir -p "$app/Contents/MacOS"
 mkdir -p "$app/Contents/Resources"
 cp LICENSE vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$app/Contents/Resources/"
 cp assets/ilmek.icns "$app/Contents/Resources/ilmek.icns"
 cp "${1:-target/release/ilmek}" "$app/Contents/MacOS/ilmek"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
 <key>CFBundleIconFile</key><string>ilmek.icns</string>
@@ -14,7 +15,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>io.github.guraysenova.ilmek</string>
 <key>CFBundleName</key><string>Ilmek</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.0</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

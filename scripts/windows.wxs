@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-<Package Name="Ilmek" Manufacturer="Ilmek" Version="0.1.0" UpgradeCode="87BECDB4-97E6-43B3-AD16-BBB7ACFB4989" Scope="perUser">
+<Package Name="Ilmek" Manufacturer="Ilmek" Version="$(var.Version)" UpgradeCode="87BECDB4-97E6-43B3-AD16-BBB7ACFB4989" Scope="perUser">
 <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version is already installed."/>
 <MediaTemplate EmbedCab="yes"/>
 <StandardDirectory Id="LocalAppDataFolder">

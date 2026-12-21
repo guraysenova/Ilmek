@@ -1944,6 +1944,9 @@ mod tests {
             .unwrap()
         };
         run("git init -b main");
+        // Keep the merge fixture independent of the host's checkout settings.
+        run("git config core.autocrlf false");
+        run("git config core.eol lf");
         run("git config user.name Demo");
         run("git config user.email demo@example.org");
         run("git config commit.gpgsign false");

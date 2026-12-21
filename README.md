@@ -45,6 +45,8 @@ Open a repository to stage individual lines, compare before and after images, wr
 
 ## Get started
 
+[GitHub Releases](https://github.com/guraysenova/Ilmek/releases) lists published builds for Windows x64 (MSI, ZIP or EXE), macOS (universal DMG or ZIP) and Linux x64 (AppImage, DEB, RPM or tar.gz). Each platform needs Git installed.
+
 Install Git, a current stable Rust toolchain and native build tools. Linux needs a graphical session with OpenGL and a file chooser portal. Build from source with
 
 ```sh
@@ -80,12 +82,18 @@ AI assistance is off by default. Connect a local or remote model to draft a comm
 
 ## Contributing
 
+**We’re looking for UI/UX contributors.** Can you tell at a glance which repositories **Push checked** will affect? Can you review a diff comfortably in a narrow window? Try a task in either theme and [open an issue](https://github.com/guraysenova/Ilmek/issues) with a sketch, an annotated screenshot using sample data, or a short account of where you got stuck. Design feedback is welcome even if you don’t write Rust.
+
 Reports from real multi-repository workflows are especially useful. Include your operating system, Git version, steps to reproduce and what you expected. Remove private paths, tokens and remote URLs.
 
-[Open an issue](https://github.com/guraysenova/Ilmek/issues) · [Contributor guide](CONTRIBUTING.md) · [Coding agent instructions](AGENTS.md) · [Desktop build template](.github/desktop-build.yml)
+[Open an issue](https://github.com/guraysenova/Ilmek/issues) · [Contributor guide](CONTRIBUTING.md) · [Coding agent instructions](AGENTS.md) · [Desktop build workflow](.github/workflows/desktop-build.yml)
 
 ## License
 
 Ilmek is available under the [MIT License](LICENSE). The vendored eframe code retains its [Apache 2.0 license](vendor/eframe/LICENSE-APACHE) and [local change notes](vendor/eframe/LOCAL-CHANGES.md).
 
-The Ilmek mark connects two Git nodes with a single loop of thread. [Vector icon](assets/ilmek.svg) · [High-resolution PNG](assets/ilmek-512.png)
+## Why Ilmek?
+
+In Turkish, *ilmek* is a loop of yarn, the stitch you make when knitting. A single thread connects the stitches, but you can still pick out each one. That’s how we want a workspace to feel. You can see how your projects fit together and still choose exactly which repositories to pull or push.
+
+Our logo draws that connection with a single loop of thread between two Git nodes. [Vector icon](assets/ilmek.svg) · [High-resolution PNG](assets/ilmek-512.png)
