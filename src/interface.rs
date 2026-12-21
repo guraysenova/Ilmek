@@ -472,7 +472,11 @@ impl Dashboard {
                 ui.add_space(28.);
                 if self.rx.is_some() {
                     ui.spinner();
-                    ui.label("Looking for repositories…");
+                    ui.label(if self.status.is_empty() {
+                        "Looking for repositories…"
+                    } else {
+                        &self.status
+                    });
                 } else if self.editing {
                     ui.weak("No matching repositories.");
                     if ui.button("Show all repositories").clicked() {

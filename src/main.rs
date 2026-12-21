@@ -80,21 +80,31 @@ fn scan(root: PathBuf) -> (Vec<PathBuf>, usize) {
     scan_root(root, "", &BTreeSet::new())
 }
 fn scan_root(root: PathBuf, exclude: &str, ignored: &BTreeSet<PathBuf>) -> (Vec<PathBuf>, usize) {
-    let mut stack = vec![root];
+    discover(root, exclude, ignored, |_| {})
+}
+
+fn discover(
+    root: PathBuf,
+    exclude: &str,
+    ignored: &BTreeSet<PathBuf>,
+    mut progress: impl FnMut(Option<&Path>),
+) -> (Vec<PathBuf>, usize) {
+    // Visit shallow projects before walking large build and dependency trees.
+    let mut folders = std::collections::VecDeque::from([root]);
+    let excluded: BTreeSet<_> = exclude
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::ffi::OsString::from)
+        .collect();
     let mut list = vec![];
     let mut skipped = 0;
-    while let Some(p) = stack.pop() {
+    while let Some(p) = folders.pop_front() {
         if repositories::ignored(&p, ignored) {
             continue;
         }
-        if p.join(".git").exists() {
-            if valid(&p) {
-                list.push(p.clone())
-            } else {
-                skipped += 1
-            }
-        }
-        let Ok(entries) = fs::read_dir(p) else {
+        progress(None);
+        let Ok(entries) = fs::read_dir(&p) else {
             skipped += 1;
             continue;
         };
@@ -103,11 +113,18 @@ fn scan_root(root: PathBuf, exclude: &str, ignored: &BTreeSet<PathBuf>) -> (Vec<
                 skipped += 1;
                 continue;
             };
-            if e.file_name() == ".git" || exclude.split(',').any(|v| e.file_name() == v.trim()) {
+            let name = e.file_name();
+            if name == ".git" {
+                if valid(&p) {
+                    progress(Some(&p));
+                    list.push(p.clone());
+                } else {
+                    skipped += 1;
+                }
                 continue;
             }
             match e.file_type() {
-                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(t) if t.is_dir() && !excluded.contains(&name) => folders.push_back(e.path()),
                 Err(_) => skipped += 1,
                 _ => (),
             }
@@ -344,6 +361,7 @@ enum Event {
     Files(PathBuf, Vec<(String, String)>),
     Status(PathBuf, Result<RepoStatus, String>),
     Review(Review),
+    Scanning(usize, Option<PathBuf>),
     Found(Vec<PathBuf>, usize),
     Running(PathBuf),
     Result(PathBuf, bool, String),
@@ -405,8 +423,20 @@ impl Dashboard {
         thread::spawn(move || {
             let mut list = vec![];
             let mut n = 0;
+            let mut visited = 0;
+            let mut last_update = std::time::Instant::now();
             for root in roots {
-                let (mut found, skipped) = scan_root(root, &exclude, &ignored);
+                let (mut found, skipped) = discover(root, &exclude, &ignored, |repo| {
+                    if repo.is_none() {
+                        visited += 1;
+                    }
+                    if repo.is_some()
+                        || last_update.elapsed() >= std::time::Duration::from_millis(250)
+                    {
+                        let _ = tx.send(Event::Scanning(visited, repo.map(Path::to_owned)));
+                        last_update = std::time::Instant::now();
+                    }
+                });
                 list.append(&mut found);
                 n += skipped
             }
@@ -667,6 +697,17 @@ impl Dashboard {
                 Ok(Event::Review(r)) => {
                     self.confirm = Some(r);
                     self.status = "Review push".into()
+                }
+                Ok(Event::Scanning(count, path)) => {
+                    if let Some(path) = path {
+                        if let Err(index) = self.repos.binary_search(&path) {
+                            self.repos.insert(index, path);
+                        }
+                    }
+                    self.status = format!(
+                        "Scanning · {count} folders · {} repositories",
+                        self.repos.len()
+                    );
                 }
                 Ok(Event::Found(list, n)) => {
                     self.repos = list;
@@ -1225,6 +1266,22 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_reports_shallow_matches_before_finishing() {
+        let root = std::env::temp_dir().join(format!("ilmek-progress-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let repo = root.join("project");
+        fs::create_dir(&repo).unwrap();
+        output(&repo, &["init"]).unwrap();
+        fs::create_dir_all(repo.join("build/deep")).unwrap();
+        let mut events = vec![];
+        let found = discover(root.clone(), "", &BTreeSet::new(), |p| {
+            events.push(p.map(Path::to_owned))
+        });
+        assert_eq!(events, vec![None, None, Some(repo.clone()), None, None]);
+        assert_eq!(found, (vec![repo], 0));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn refresh_and_sync() {
         let base = std::env::temp_dir().join(format!("dashboard-test-{}", std::process::id()));

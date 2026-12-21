@@ -6,7 +6,7 @@
 
 [![Desktop builds](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml/badge.svg?branch=main)](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml)
 [![Latest release](https://img.shields.io/github/v/release/guraysenova/Ilmek?label=latest%20release)](https://github.com/guraysenova/Ilmek/releases/latest)
-[![Release downloads](https://img.shields.io/github/downloads/guraysenova/Ilmek/total)](https://github.com/guraysenova/Ilmek/releases)
+[![Release downloads](https://img.shields.io/github/downloads/guraysenova/Ilmek/total?label=downloads)](https://github.com/guraysenova/Ilmek/releases)
 [![License](https://img.shields.io/github/license/guraysenova/Ilmek)](LICENSE)
 
 **Pull all your projects, push a selected few, and see what changed across your workspace.**
