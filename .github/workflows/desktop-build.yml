@@ -115,17 +115,17 @@ jobs:
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --draft --generate-notes --title "Ilmek $GITHUB_REF_NAME" "${files[@]}" SHA256SUMS
-      - name: Publish v0.1.1 after all uploads succeed
-        if: github.ref == 'refs/tags/v0.1.1'
+      - name: Publish v0.1.2 after all uploads succeed
+        if: github.ref == 'refs/tags/v0.1.2'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest --notes-file - <<'NOTES'
-          Ilmek now shows repositories as discovery progresses. Right-click a repository to remove it from the list, ignore its folder and nested repositories, or review moving the local folder to Trash. Restore ignored folders in Settings → Workspace.
+          Ilmek now restores saved repositories and fetches updates in the background without scanning folders at startup. Use **Fetch all** to update known repositories and **Rescan folders** to discover new ones.
 
-          Windows tray commands now work while the window is hidden. Use Manage → Quit Ilmek to exit directly.
+          **Upgrading from an earlier version?** Use **Rescan folders** once to populate the full list. Missing checkouts appear greyed out. **Delete entry** forgets the saved path without touching files. If a drive is offline, reconnect it and use **Fetch all**.
 
           Packages are available for Windows x64, universal macOS and Linux x64. Install Git before launching. The Windows packages are unsigned and the macOS app is ad hoc signed without notarization. Use SHA256SUMS to verify downloads.
 
-          [Full changelog](https://github.com/guraysenova/Ilmek/compare/v0.1.0...v0.1.1)
+          [Full changelog](https://github.com/guraysenova/Ilmek/compare/v0.1.1...v0.1.2)
           NOTES

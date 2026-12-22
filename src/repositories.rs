@@ -23,6 +23,154 @@ pub fn ignored(path: &Path, folders: &BTreeSet<PathBuf>) -> bool {
     }
 }
 
+impl Settings {
+    // Old settings contain only paths referenced by user choices. Never walk a
+    // directory to fill a missing cache, and distinguish an intentionally empty list.
+    pub fn saved_paths(&mut self) -> BTreeSet<PathBuf> {
+        let mut saved = self.repositories.take().unwrap_or_else(|| {
+            self.selected
+                .iter()
+                .chain(&self.prefs.favorites)
+                .chain(&self.prefs.tabs)
+                .chain(&self.prefs.auto_pull)
+                .chain(self.categories.iter().flat_map(|c| &c.members))
+                .cloned()
+                .collect()
+        });
+        saved.retain(|path| {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                && self.root.iter().chain(&self.prefs.roots).any(|root| {
+                    path.strip_prefix(root).is_ok_and(|rel| {
+                        !rel.iter().any(|part| {
+                            part == ".git"
+                                || self.prefs.excluded.split(',').any(|v| part == v.trim())
+                        })
+                    })
+                })
+        });
+        self.repositories = Some(saved.clone());
+        saved.retain(|path| !ignored(path, &self.ignored));
+        saved
+    }
+}
+
+pub fn unavailable_reason(path: &Path) -> Option<String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some("Folder missing. It may have moved or the drive is offline.".into())
+        }
+        Err(e) => return Some(format!("Cannot access folder: {e}")),
+        Ok(m) if !m.is_dir() => {
+            return Some("The saved path is no longer a repository folder.".into())
+        }
+        _ => {}
+    }
+    match path.join(".git").try_exists() {
+        Ok(true) => None,
+        Ok(false) => Some("Git metadata missing. This folder is no longer a checkout.".into()),
+        Err(e) => Some(format!("Cannot read Git metadata: {e}")),
+    }
+}
+
+impl Dashboard {
+    pub fn start_workspace(&mut self) {
+        if self.settings.root.is_none() {
+            return;
+        }
+        self.tray_background = true;
+        self.check_workspace(false, true, BTreeSet::new());
+    }
+
+    fn delete_saved_entry(&mut self, path: &Path) {
+        self.unavailable.remove(path);
+        self.status = format!(
+            "{} available · {} unavailable",
+            self.repos.len(),
+            self.unavailable.len()
+        );
+        if let Some(saved) = &mut self.settings.repositories {
+            saved.remove(path);
+        }
+        self.settings.selected.remove(path);
+        self.settings.prefs.favorites.remove(path);
+        self.settings.prefs.tabs.retain(|p| p != path);
+        self.settings.prefs.auto_pull.remove(path);
+        self.settings.prefs.notes.remove(path);
+        for category in &mut self.settings.categories {
+            category.members.remove(path);
+        }
+    }
+
+    pub fn unavailable_rows(&mut self, ui: &mut egui::Ui, ready: bool) -> bool {
+        if self.unavailable.is_empty() || self.editing {
+            return false;
+        }
+        let prefs = &self.settings.prefs;
+        let query = prefs.query.to_lowercase();
+        let mut delete = None;
+        let mut shown = false;
+        let height = if self.repos.is_empty() {
+            ui.available_height()
+        } else {
+            (ui.available_height() * 0.36).max(94.)
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("unavailable repositories")
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (path, reason) in &self.unavailable {
+                    if self
+                        .category
+                        .is_some_and(|i| !self.settings.categories[i].members.contains(path))
+                        || (self.nav.selected_only && !self.settings.selected.contains(path))
+                        || !desk::matches_filter(
+                            &prefs.filter,
+                            None,
+                            prefs.favorites.contains(path),
+                            true,
+                        )
+                        || !query
+                            .split_whitespace()
+                            .all(|term| path.to_string_lossy().to_lowercase().contains(term))
+                    {
+                        continue;
+                    }
+                    shown = true;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Delete entry"))
+                            .on_hover_text("Forget this saved path only. No files will be deleted.")
+                            .clicked()
+                        {
+                            delete = Some(path.clone());
+                        }
+                        ui.vertical(|ui| {
+                            ui.add_enabled(
+                                false,
+                                egui::Label::new(
+                                    egui::RichText::new(path.display().to_string()).strong(),
+                                )
+                                .truncate(),
+                            )
+                            .on_disabled_hover_text(path.display().to_string());
+                            ui.add(egui::Label::new(egui::RichText::new(reason).weak()).wrap());
+                        });
+                    });
+                    ui.separator();
+                }
+            });
+        if let Some(path) = delete {
+            self.delete_saved_entry(&path);
+            self.persist();
+        }
+        shown
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Preview {
     path: PathBuf,
@@ -85,6 +233,12 @@ impl Dashboard {
         let folders = BTreeSet::from([path.to_owned()]);
         let keep = |p: &PathBuf| !ignored(p, &folders);
         self.repos.retain(keep);
+        self.unavailable.retain(|p, _| keep(p));
+        if !self.settings.ignored.contains(path) {
+            if let Some(saved) = &mut self.settings.repositories {
+                saved.retain(keep);
+            }
+        }
         self.details.retain(|p, _| keep(p));
         self.results.retain(|p, _| keep(p));
         self.settings.prefs.tabs.retain(keep);
@@ -123,7 +277,7 @@ impl Dashboard {
             if let Some(path) = restore {
                 self.settings.ignored.remove(&path);
                 self.persist();
-                self.refresh(false);
+                self.check_workspace(false, false, BTreeSet::new());
             }
         });
     }
@@ -186,6 +340,142 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_startup_fetches_only_known_paths_and_preserves_missing_entries() {
+        let root = std::env::temp_dir().join(format!("ilmek-startup-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let run = |p: &Path, args: &[&str]| output(p, args).unwrap();
+        run(
+            &root,
+            &["init", "--bare", "--initial-branch=main", "remote.git"],
+        );
+        run(&root, &["clone", "remote.git", "writer"]);
+        let writer = root.join("writer");
+        let commit = |msg: &str| {
+            run(
+                &writer,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    msg,
+                ],
+            )
+        };
+        commit("first");
+        run(&writer, &["push", "origin", "main"]);
+        run(&root, &["clone", "remote.git", "saved"]);
+        let repo = root.join("saved");
+        fs::write(repo.join("local"), "untouched").unwrap();
+        commit("second");
+        run(&writer, &["push", "origin", "main"]);
+        let missing = root.join("missing");
+        let offline = root.join("offline");
+        run(&root, &["init", "offline"]);
+        run(&offline, &["remote", "add", "origin", "../not-a-remote"]);
+        let mut app = Dashboard::default();
+        app.settings.root = Some(root.clone());
+        app.settings.selected.insert(missing.clone());
+        app.settings.repositories = Some(BTreeSet::from([
+            repo.clone(),
+            missing.clone(),
+            offline.clone(),
+        ]));
+        app.settings = serde_json::from_slice(&serde_json::to_vec(&app.settings).unwrap()).unwrap();
+        app.start_workspace();
+        assert!(app.repos.contains(&repo));
+        let events: Vec<_> = app.rx.take().unwrap().into_iter().collect();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Event::Scanning(..) | Event::Found(..))));
+        let (tx, rx) = channel();
+        for e in events {
+            tx.send(e).unwrap();
+        }
+        drop(tx);
+        app.rx = Some(rx);
+        app.poll(&egui::Context::default());
+        assert!(!app.repos.contains(&writer));
+        assert!(!app.repos.contains(&missing));
+        assert!(app.settings.selected.contains(&missing));
+        assert!(app.unavailable[&missing].contains("missing"));
+        assert!(app.details[&offline]
+            .as_ref()
+            .unwrap()
+            .fetch_error
+            .is_some());
+        assert_eq!(app.details[&repo].as_ref().unwrap().counts, Some((0, 1)));
+        assert_eq!(fs::read_to_string(repo.join("local")).unwrap(), "untouched");
+        app.refresh(false);
+        let events: Vec<_> = app.rx.take().unwrap().into_iter().collect();
+        assert!(events.iter().any(|e|matches!(e,Event::Found(paths,_) if paths.contains(&writer)&&paths.contains(&missing))));
+        fs::create_dir(&missing).unwrap();
+        fs::write(missing.join("keep"), "safe").unwrap();
+        app.delete_saved_entry(&missing);
+        assert!(!app.settings.saved_paths().contains(&missing));
+        assert!(!app.settings.selected.contains(&missing));
+        assert!(missing.join("keep").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_settings_and_unavailable_rows() {
+        let root = std::env::temp_dir();
+        let missing = root.join("missing-project");
+        let mut app = Dashboard::default();
+        app.settings = serde_json::from_value(
+            serde_json::json!({"root":root,"selected":[missing],"prefs":{"start_fetch":false}}),
+        )
+        .unwrap();
+        assert!(app.settings.saved_paths().contains(&missing));
+        app.settings.ignored.insert(missing.clone());
+        assert!(app.settings.saved_paths().is_empty());
+        app.settings.ignored.clear();
+        assert!(app.settings.saved_paths().contains(&missing));
+        app.unavailable
+            .insert(missing.clone(), "Folder missing. Check the path.".into());
+        for (width, dark) in [(360., true), (960., false)] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 540.),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.panel(ui, true, &mut vec![]);
+                });
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(labels.contains(&"Delete entry"));
+            assert!(labels.iter().any(|t| t.contains("Folder missing")));
+            assert!(!labels.iter().any(|t| t.contains("No saved repositories")));
+        }
+    }
 
     #[test]
     fn ignored_subtrees_survive_reload_and_unignore() {

@@ -27,7 +27,6 @@ pub struct Prefs {
     pub excluded: String,
     pub minutes: u32,
     pub workers: usize,
-    pub start_fetch: bool,
     pub focus_scan: bool,
     pub fetch: bool,
     pub auto_pull: BTreeSet<PathBuf>,
@@ -766,7 +765,7 @@ impl Dashboard {
         dirty |= ui
             .add(
                 egui::Slider::new(&mut prefs.minutes, 0..=120)
-                    .text("Minutes between scans · 0 disables"),
+                    .text("Minutes between status checks · 0 disables"),
             )
             .changed();
         if dirty {
@@ -814,12 +813,11 @@ impl Dashboard {
                         self.settings.prefs.options.key.clear();
                         self.settings.prefs.options.schedules.clear();
                         self.settings.prefs.auto_pull.clear();
-                        self.settings.prefs.start_fetch = false;
                         self.settings.prefs.fetch = false;
                         self.category = None;
                         self.editing = false;
                         self.persist();
-                        self.refresh(false)
+                        self.check_workspace(false, false, BTreeSet::new())
                     }
                     None => self.error = "Invalid settings".into(),
                 }
@@ -1359,7 +1357,17 @@ impl Dashboard {
                 d.workflow.clear()
             }
         });
-        if d.page=="Sync"&&ui.button("Review sync · clean repositories only").on_hover_text("Uses local tracking data. Refresh first. Skips diverged or dirty repositories.").clicked(){self.smart_sync();return}
+        if d.page == "Sync"
+            && ui
+                .button("Review sync · clean repositories only")
+                .on_hover_text(
+                    "Uses local tracking data. Fetch first. Skips diverged or dirty repositories.",
+                )
+                .clicked()
+        {
+            self.smart_sync();
+            return;
+        }
         let d = &mut self.desk;
         if d.action.is_empty() {
             return;
@@ -1762,7 +1770,7 @@ impl Dashboard {
             }
         }
         self.error = if jobs.is_empty() {
-            "No clean, one-direction updates. Refresh to check remote state.".into()
+            "No clean, one-direction updates. Fetch to check remote state.".into()
         } else {
             String::new()
         };

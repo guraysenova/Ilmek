@@ -62,7 +62,7 @@ fn targets(app: &Dashboard, action: &str) -> Vec<PathBuf> {
 }
 const ITEMS: [(&str, &str); 3] = [
     ("show", "Show Ilmek"),
-    ("refresh", "Refresh repositories"),
+    ("refresh", "Rescan folders"),
     ("quit", "Quit Ilmek"),
 ];
 #[cfg(not(target_os = "linux"))]
@@ -955,7 +955,27 @@ fn mac_icon_has_transparent_margins() {
 }
 
 #[test]
+#[ignore = "Contacts the public Ilmek GitHub release API"]
+fn public_release_smoke_test() {
+    let message = check_release("guraysenova/Ilmek").unwrap();
+    println!("{message}");
+    assert!(message.starts_with("Up to date") || message.contains("available"));
+}
+
+#[test]
 fn public_check_does_not_install() {
+    let installed = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let current = format!(r#"{{"tag_name":"v{installed}"}}"#);
+    assert!(release_info(current.as_bytes())
+        .unwrap()
+        .starts_with("Up to date"));
+    let mut next = installed;
+    next.patch += 1;
+    let upcoming = format!(r#"{{"tag_name":"v{next}"}}"#);
+    assert_eq!(
+        release_info(upcoming.as_bytes()).unwrap(),
+        format!("Version {next} available. Nothing was installed.")
+    );
     assert!(release_info(br#"{"tag_name":"v99.2.3"}"#)
         .unwrap()
         .contains("available"));

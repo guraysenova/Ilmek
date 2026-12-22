@@ -23,7 +23,7 @@ Imagine a product split across a web app, an API, a mobile client and several sh
 
 | What you want to do | How to do it in Ilmek |
 | --- | --- |
-| Start the day up to date | **Refresh** rescans nested folders and fetches remote state. **All shown → Pull all** fast-forwards the visible repositories. |
+| Start the day up to date | Startup fetches saved repositories. **Fetch all** repeats the fetch without rescanning. **All shown → Pull all** fast-forwards the visible repositories. |
 | Work on one part of a product | Create a category such as Backend or Mobile. A repository can belong to several categories. Each category can have its own commit title and message. |
 | Ship changes from a few repositories | Check the rows and use **Push checked**. Ilmek remembers selections between sessions. Hidden rows are excluded from list actions. |
 | Find work you missed | Filter by local changes, incoming commits, outgoing commits or conflicts. Click a tray count to open the matching list. |
@@ -61,7 +61,7 @@ cargo run --locked --release
 ```
 
 1. Choose a trusted parent folder. Git commands may invoke hooks or credential helpers.
-2. Click **Refresh** to discover nested repositories and fetch tracking information.
+2. Use **Rescan folders** to discover new repositories and fetch tracking information. Ilmek remembers the list across restarts.
 3. Check a few repositories or make a category. Confirm the displayed count before your first batch action.
 
 No hosting account is required to work with local repositories. Configure Git credentials and upstream branches before syncing. Provider browsing, update checks and optional model requests use curl. The GitHub CLI enables device sign-in and advanced GitHub operations.

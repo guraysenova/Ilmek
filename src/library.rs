@@ -380,6 +380,10 @@ pub fn register(settings: &mut Settings, path: PathBuf, category: Option<usize>)
     } else {
         settings.root = Some(path.clone());
     }
+    settings
+        .repositories
+        .get_or_insert_with(BTreeSet::new)
+        .insert(path.clone());
     if let Some(c) = category.and_then(|i| settings.categories.get_mut(i)) {
         c.members.insert(path);
     }

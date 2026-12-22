@@ -211,15 +211,10 @@ impl Dashboard {
                             && !self.settings.prefs.tabs.is_empty()
                         {
                             ui.menu_button("Recent", |ui| {
-                                for p in self
-                                    .settings
-                                    .prefs
-                                    .tabs
-                                    .clone()
-                                    .into_iter()
-                                    .rev()
-                                    .filter(|p| p.exists())
-                                {
+                                for p in self.settings.prefs.tabs.clone().into_iter().rev() {
+                                    if !self.repos.contains(&p) {
+                                        continue;
+                                    }
                                     if ui
                                         .button(p.file_name().unwrap_or_default().to_string_lossy())
                                         .on_hover_text(p.display().to_string())
@@ -455,6 +450,10 @@ impl Dashboard {
             .clicked()
         {
             self.repos.retain(|r| r != p);
+            if let Some(saved) = &mut self.settings.repositories {
+                saved.remove(p);
+            }
+            self.persist();
             ui.close_menu();
         }
         if ui
@@ -495,8 +494,8 @@ impl Dashboard {
                         "Choose a parent folder to find Git repositories in all of its subfolders.",
                     );
                 } else if self.repos.is_empty() {
-                    ui.heading("No Git repositories found");
-                    ui.label("Choose another folder or use Clone / New above.");
+                    ui.heading("No saved repositories");
+                    ui.label("Choose Rescan folders to discover repositories, or use Clone / New.");
                 } else {
                     ui.heading("No matching repositories");
                     if ui.button("Reset search and filters").clicked() {

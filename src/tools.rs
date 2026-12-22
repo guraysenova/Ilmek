@@ -417,9 +417,7 @@ impl Dashboard {
         let mut dirty = ui
             .add(egui::Slider::new(&mut prefs.workers, 1..=8).text("Concurrent repositories"))
             .changed();
-        dirty |= ui
-            .checkbox(&mut prefs.start_fetch, "Fetch at startup")
-            .changed();
+        ui.weak("Startup fetches saved repositories without scanning folders.");
         dirty |= ui
             .checkbox(
                 &mut prefs.focus_scan,
@@ -435,13 +433,13 @@ impl Dashboard {
         dirty |= ui
             .add(
                 egui::Slider::new(&mut prefs.minutes, 0..=120)
-                    .text("Minutes between scans · 0 disables"),
+                    .text("Minutes between status checks · 0 disables"),
             )
             .changed();
         dirty |= ui
             .checkbox(
                 &mut prefs.fetch,
-                "Fetch remote changes during scheduled scans",
+                "Fetch remote changes during scheduled checks",
             )
             .changed();
         ui.label("While the app is running, scheduled pulls fast-forward only clean repositories on their current tracked branch. Review and conflict editing suspend automation.");
@@ -487,12 +485,12 @@ impl Dashboard {
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60 * prefs.minutes as u64))
             {
                 let pulls = prefs.auto_pull.clone();
-                self.scan_with(prefs.fetch, pulls);
+                self.check_workspace(false, prefs.fetch, pulls);
                 return;
             }
         }
         if regained && prefs.focus_scan {
-            self.refresh(false)
+            self.check_workspace(false, false, BTreeSet::new())
         }
     }
 }
@@ -679,7 +677,7 @@ mod tests {
         fs::remove_dir_all(p).unwrap()
     }
     #[test]
-    fn scheduled_scan() {
+    fn scheduled_status_check() {
         let mut app = Dashboard::default();
         app.settings.prefs.minutes = 1;
         app.settings.root = Some(std::env::temp_dir().join("dashboard-missing-test-root"));
@@ -717,6 +715,7 @@ fn scheduled_pull_preserves_edits() {
     app.settings.root = Some(root.clone());
     app.settings.prefs.minutes = 1;
     app.settings.prefs.auto_pull = BTreeSet::from([dirty.clone(), clean.clone()]);
+    app.settings.repositories = Some(app.settings.prefs.auto_pull.clone());
     app.schedule(&egui::Context::default(), true);
     let events = app.rx.take().unwrap().into_iter().collect::<Vec<_>>();
     assert!(events

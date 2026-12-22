@@ -45,6 +45,7 @@ struct Settings {
     root: Option<PathBuf>,
     selected: BTreeSet<PathBuf>,
     ignored: BTreeSet<PathBuf>,
+    repositories: Option<BTreeSet<PathBuf>>,
 }
 fn config() -> PathBuf {
     settings_path(&dirs::config_dir().expect("No config directory"))
@@ -280,6 +281,10 @@ fn inspect(p: &Path, fetch: bool) -> Result<RepoStatus, String> {
     if !valid(p) {
         return Err("Repository unavailable".into());
     }
+    inspect_checkout(p, fetch)
+}
+
+fn inspect_checkout(p: &Path, fetch: bool) -> Result<RepoStatus, String> {
     let mut info = RepoStatus::default();
     if fetch && !output(p, &["remote"])?.is_empty() {
         info.fetch_error = output(p, &["fetch", "--no-tags", "--no-recurse-submodules"]).err();
@@ -363,6 +368,7 @@ enum Event {
     Review(Review),
     Scanning(usize, Option<PathBuf>),
     Found(Vec<PathBuf>, usize),
+    Unavailable(PathBuf, String),
     Running(PathBuf),
     Result(PathBuf, bool, String),
 }
@@ -379,6 +385,8 @@ struct Dashboard {
     desk: desk::Desk,
     settings: Settings,
     repos: Vec<PathBuf>,
+    unavailable: BTreeMap<PathBuf, String>,
+    checking_workspace: bool,
     details: BTreeMap<PathBuf, Result<RepoStatus, String>>,
     results: BTreeMap<PathBuf, (bool, String)>,
     rx: Option<Receiver<Event>>,
@@ -399,29 +407,42 @@ impl Dashboard {
             .unwrap_or_default()
     }
     fn refresh(&mut self, fetch: bool) {
-        self.scan_with(fetch, BTreeSet::new())
+        self.check_workspace(true, fetch, BTreeSet::new())
     }
-    fn scan_with(&mut self, fetch: bool, pulls: BTreeSet<PathBuf>) {
+    fn check_workspace(&mut self, rescan: bool, fetch: bool, pulls: BTreeSet<PathBuf>) {
         askpass::reset();
         let Some(root) = self.settings.root.clone() else {
             return;
         };
-        self.repos.clear();
+        self.checking_workspace = true;
+        let saved = self.settings.saved_paths();
+        self.repos = saved.iter().cloned().collect();
+        self.unavailable.clear();
         self.details.clear();
         self.results.clear();
-        self.status = "Scanning folders…".into();
+        self.status = if rescan {
+            "Scanning folders…"
+        } else if fetch {
+            "Fetching saved repositories…"
+        } else {
+            "Checking saved repositories…"
+        }
+        .into();
         self.extra.source.clear();
         self.extra.timer = Some(std::time::Instant::now());
         let workers = self.workers();
-        let mut roots = self.settings.prefs.roots.clone();
-        roots.insert(root);
+        let mut roots = BTreeSet::new();
+        if rescan {
+            roots.extend(self.settings.prefs.roots.iter().cloned());
+            roots.insert(root);
+        }
         let background = self.tray_background;
         let exclude = self.settings.prefs.excluded.clone();
         let ignored = self.settings.ignored.clone();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         thread::spawn(move || {
-            let mut list = vec![];
+            let mut list: Vec<_> = saved.into_iter().collect();
             let mut n = 0;
             let mut visited = 0;
             let mut last_update = std::time::Instant::now();
@@ -442,15 +463,26 @@ impl Dashboard {
             }
             list.sort();
             list.dedup();
-            if tx.send(Event::Found(list.clone(), n)).is_err() {
+            if rescan && tx.send(Event::Found(list.clone(), n)).is_err() {
                 return;
             }
             tools::pool(list, workers, PathBuf::clone, |p| {
                 if background {
                     askpass::background();
                 }
+                if let Some(reason) = repositories::unavailable_reason(&p) {
+                    let _ = tx.send(Event::Unavailable(p, reason));
+                    return;
+                }
+                if !valid(&p) {
+                    let _ = tx.send(Event::Unavailable(
+                        p,
+                        "Git could not open this checkout. Check the path and permissions.".into(),
+                    ));
+                    return;
+                }
                 let auto = pulls.contains(&p);
-                let mut status = inspect(&p, fetch || auto);
+                let mut status = inspect_checkout(&p, fetch || auto);
                 if auto
                     && status.as_ref().is_ok_and(|s| {
                         s.changed == 0
@@ -709,7 +741,17 @@ impl Dashboard {
                         self.repos.len()
                     );
                 }
+                Ok(Event::Unavailable(path, reason)) => {
+                    self.repos.retain(|p| p != &path);
+                    self.details.remove(&path);
+                    self.unavailable.insert(path, reason);
+                }
                 Ok(Event::Found(list, n)) => {
+                    self.settings
+                        .repositories
+                        .get_or_insert_with(BTreeSet::new)
+                        .extend(list.iter().cloned());
+                    self.persist();
                     self.repos = list;
                     self.status = if n == 0 {
                         "Repositories found".into()
@@ -773,6 +815,14 @@ impl Dashboard {
                 }
                 Err(_) => {
                     self.rx = None;
+                    if self.checking_workspace {
+                        self.checking_workspace = false;
+                        self.status = format!(
+                            "{} available · {} unavailable",
+                            self.repos.len(),
+                            self.unavailable.len()
+                        );
+                    }
                     self.extra.running.clear();
                     self.tray_background = false;
                     if !self.results.is_empty() {
@@ -802,7 +852,7 @@ impl eframe::App for Dashboard {
         if self.rx.is_none() && self.desk.discover {
             self.desk.discover = false;
             if self.results.values().any(|r| r.0) {
-                self.refresh(false)
+                self.check_workspace(false, false, BTreeSet::new())
             }
         }
         let unlocked = self.rx.is_none()
@@ -1015,7 +1065,20 @@ impl Dashboard {
                     }
                 }
                 if ui
-                    .add_enabled(self.settings.root.is_some(), egui::Button::new("Refresh"))
+                    .add_enabled(
+                        !self.repos.is_empty() || !self.unavailable.is_empty(),
+                        egui::Button::new("Fetch all"),
+                    )
+                    .on_hover_text("Fetch saved repositories without scanning folders")
+                    .clicked()
+                {
+                    self.check_workspace(false, true, BTreeSet::new());
+                }
+                if ui
+                    .add_enabled(
+                        self.settings.root.is_some(),
+                        egui::Button::new("Rescan folders"),
+                    )
                     .clicked()
                 {
                     self.refresh(true)
@@ -1189,7 +1252,11 @@ impl Dashboard {
             });
             return;
         }
-        self.rows(ui, visible, unlocked && self.rx.is_none());
+        let ready = unlocked && self.rx.is_none();
+        if self.unavailable_rows(ui, ready) && visible.is_empty() {
+            return;
+        }
+        self.rows(ui, visible, ready);
     }
 }
 fn main() -> eframe::Result<()> {
@@ -1228,8 +1295,7 @@ fn main() -> eframe::Result<()> {
         .prefs
         .options
         .configure_tray(hidden || app.studio.login);
-    app.tray_background = hidden && app.settings.root.is_some();
-    app.refresh(app.settings.prefs.start_fetch);
+    app.start_workspace();
     eframe::run_native(
         "Ilmek",
         eframe::NativeOptions {
