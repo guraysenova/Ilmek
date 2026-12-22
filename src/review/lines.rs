@@ -26,20 +26,30 @@ impl Selection {
         }
         let checked = self.selected.contains(&index);
         let (rect, response) = ui.allocate_exact_size(egui::vec2(16., 18.), egui::Sense::click());
-        let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(12., 12.));
-        let stroke = ui.visuals().text_color();
-        ui.painter()
-            .rect_stroke(icon, 2., (1., stroke), egui::StrokeKind::Inside);
-        if checked || response.hovered() {
-            ui.painter().rect_filled(
-                icon.shrink(2.),
-                1.,
-                if checked {
-                    stroke
-                } else {
-                    stroke.gamma_multiply(0.45)
-                },
+        let center = rect.center();
+        let icon = egui::Rect::from_center_size(center, egui::vec2(14., 14.));
+        let fg = ui.visuals().text_color();
+        let painter = ui.painter();
+        if checked {
+            painter.rect_filled(icon, 3., fg);
+            let ink = ui.visuals().panel_fill;
+            let joint = center + egui::vec2(-1., 3.);
+            painter.line_segment([center + egui::vec2(-4., 0.), joint], (1.8, ink));
+            painter.line_segment([joint, center + egui::vec2(4., -3.)], (1.8, ink));
+        } else {
+            if response.hovered() {
+                painter.rect_filled(icon, 3., fg.gamma_multiply(0.2));
+            }
+            painter.rect_stroke(
+                icon,
+                3.,
+                (1., fg.gamma_multiply(0.65)),
+                egui::StrokeKind::Inside,
             );
+            painter.hline(icon.shrink(3.5).x_range(), center.y, (1.5, fg));
+            if rows[index].kind == '+' {
+                painter.vline(center.x, icon.shrink(3.5).y_range(), (1.5, fg));
+            }
         }
         if response
             .on_hover_text("Select line · Shift-click for a range")

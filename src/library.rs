@@ -364,7 +364,9 @@ fn assign(categories: &mut Vec<Category>, name: &str, paths: &[PathBuf]) -> usiz
             });
             categories.len() - 1
         });
-    categories[idx].members.extend(paths.iter().cloned());
+    for path in paths {
+        categories[idx].set_member(path, true);
+    }
     idx
 }
 pub fn register(settings: &mut Settings, path: PathBuf, category: Option<usize>) {
@@ -385,7 +387,7 @@ pub fn register(settings: &mut Settings, path: PathBuf, category: Option<usize>)
         .get_or_insert_with(BTreeSet::new)
         .insert(path.clone());
     if let Some(c) = category.and_then(|i| settings.categories.get_mut(i)) {
-        c.members.insert(path);
+        c.set_member(&path, true);
     }
 }
 
@@ -397,7 +399,7 @@ impl Dashboard {
             .max_height(240.)
             .show(ui, |ui| {
                 for c in &mut self.settings.categories {
-                    let count = paths.iter().filter(|p| c.members.contains(*p)).count();
+                    let count = c.count(paths);
                     let mut all = count == paths.len();
                     let part = count > 0 && !all;
                     if ui
@@ -405,11 +407,7 @@ impl Dashboard {
                         .changed()
                     {
                         for p in paths {
-                            if all {
-                                c.members.insert(p.clone());
-                            } else {
-                                c.members.remove(p);
-                            }
+                            c.set_member(p, all);
                         }
                         dirty = true;
                     }

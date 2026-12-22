@@ -13,6 +13,7 @@ pub struct Branches {
     comparison: Option<Result<Compare, String>>,
     strategy: usize,
     pub loaded: bool,
+    load_error: Option<String>,
 }
 struct Branch {
     full: String,
@@ -212,10 +213,11 @@ impl Dashboard {
             self.pane.tab = "Branches".into();
             b.current = output(&p, &["symbolic-ref", "--short", "HEAD"])
                 .unwrap_or_else(|_| "Detached HEAD".into());
+            b.load_error = None;
             b.refs = match list(&p) {
                 Ok(v) => v,
                 Err(e) => {
-                    self.error = e;
+                    b.load_error = Some(e);
                     vec![]
                 }
             };
@@ -225,21 +227,42 @@ impl Dashboard {
                 b.selected.clear();
             }
         }
+        if let Some(error) = &b.load_error {
+            interface::state_panel(ui, "Could not load branches", error);
+            if ui.button("Try again").clicked() {
+                self.pane.tab.clear();
+            }
+            return;
+        }
         let mut job = None;
+        let local = b.refs.iter().filter(|r| !r.remote).count();
+        let remote = b.refs.len() - local;
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut b.filter)
-                    .hint_text("Search branches")
-                    .desired_width(180.),
-            );
-            for (remote, title) in [(false, "Local"), (true, "Remote")] {
-                if ui.selectable_value(&mut b.remote, remote, title).changed() {
+            for (is_remote, title) in [
+                (false, format!("Local ({local})")),
+                (true, format!("Remote ({remote})")),
+            ] {
+                if interface::tab(ui, b.remote == is_remote, title).clicked()
+                    && b.remote != is_remote
+                {
+                    b.remote = is_remote;
                     b.selected.clear();
                     b.comparison = None;
                     b.create = false;
+                    b.filter.clear();
                 }
             }
-            if ui.button("New branch").clicked() {
+            if !b.refs.is_empty() || !b.filter.is_empty() {
+                ui.add(
+                    TextEdit::singleline(&mut b.filter)
+                        .hint_text("Search branches")
+                        .desired_width(160.),
+                );
+            }
+            if !b.create
+                && (local > 0 || b.current == "Detached HEAD")
+                && interface::primary(ui, "New branch").clicked()
+            {
                 b.create = true;
                 b.name.clear();
                 b.selected.clear();
@@ -255,6 +278,40 @@ impl Dashboard {
                 job = Some(vec!["git".into(), "fetch".into(), "--all".into()]);
             }
         });
+        let query = b.filter.trim().to_lowercase();
+        let entries: Vec<_> = b
+            .refs
+            .iter()
+            .filter(|r| r.remote == b.remote && r.name.to_lowercase().contains(&query))
+            .collect();
+        if entries.is_empty() && !b.create {
+            if !query.is_empty() {
+                interface::state_panel(
+                    ui,
+                    "No matching branches",
+                    "Try another branch name or clear the search to see all branches in this list.",
+                );
+                if ui.button("Clear search").clicked() {
+                    b.filter.clear();
+                }
+            } else if b.remote {
+                interface::state_panel(ui,"No remote branches","Fetch to update remote branches. If you haven't connected a remote, choose More → Remotes to add one.");
+            } else {
+                interface::state_panel(ui,"No local branches yet",&format!("Your first commit in Changes will create {}. You can also track an existing branch from Remote.",b.current));
+            }
+            if let Some(args) = job {
+                self.branch_job(p, args);
+            }
+            return;
+        }
+        if !b.create && !entries.iter().any(|r| r.full == b.selected) {
+            b.selected = entries
+                .iter()
+                .find(|r| !r.remote && r.name == b.current)
+                .map(|r| r.full.clone())
+                .unwrap_or_default();
+            b.comparison = None;
+        }
         let width = ui.available_width();
         let left = (width * 0.36).clamp(180., 340.);
         let h = (ui.ctx().screen_rect().height() - 412.).clamp(230., 650.);
@@ -264,15 +321,6 @@ impl Dashboard {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(left);
-                    let query = b.filter.to_lowercase();
-                    let entries: Vec<_> = b
-                        .refs
-                        .iter()
-                        .filter(|r| r.remote == b.remote && r.name.to_lowercase().contains(&query))
-                        .collect();
-                    if entries.is_empty() {
-                        ui.weak("No matching branches");
-                    }
                     ScrollArea::vertical()
                         .id_salt(("refs", b.remote))
                         .max_height(h)
@@ -320,7 +368,7 @@ impl Dashboard {
                             branch.map_or(&b.current, |r| &r.name)
                         ));
                         ui.add(TextEdit::singleline(&mut b.name).hint_text("feature/name"));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if interface::primary(ui, "Review creation").clicked() {
                                 match create(&p, &b.name, branch) {
                                     Ok(args) => {
@@ -337,8 +385,7 @@ impl Dashboard {
                         return;
                     }
                     let Some(r) = branch else {
-                        ui.heading(&b.current);
-                        ui.weak("Choose a branch on the left to compare, switch or merge.");
+                        interface::state_panel(ui,&format!("Compare with {}",b.current),"Choose a branch to preview incoming commits and file changes before switching or merging.");
                         return;
                     };
                     ui.heading(&r.name);
@@ -361,7 +408,7 @@ impl Dashboard {
                         {
                             job = Some(switch(r));
                         }
-                        if ui.button("Branch from here").clicked() {
+                        if !current && ui.button("Branch from here").clicked() {
                             b.create = true;
                             b.name.clear();
                         }
@@ -370,7 +417,13 @@ impl Dashboard {
                         }
                     });
                     if current {
-                        ui.weak("This is your current branch.");
+                        ui.separator();
+                        ui.strong("Current branch");
+                        ui.monospace(format!("Latest commit  {}", &r.oid[..8]));
+                        if r.upstream.is_empty() {
+                            ui.label("No upstream configured. Use Publish branch under More Git actions to set one.");
+                        }
+                        ui.weak("Select another branch to compare commits and changed files.");
                         return;
                     }
                     ui.separator();
@@ -454,6 +507,88 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repository_tabs_explain_empty_and_filtered_results() {
+        let root = std::env::temp_dir().join(format!("ilmek-view-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        output(&root, &["init", "-b", "main"]).unwrap();
+        let render = |app: &mut Dashboard, width: f32| {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if width < 600. {
+                egui::Visuals::light()
+            } else {
+                egui::Visuals::dark()
+            });
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 740.),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+            });
+            let labels = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.pos.x + t.galley.size().x <= width + 1. => {
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            for tab in ["Changes", "History", "Branches", "Sync"] {
+                assert!(labels.contains(tab), "{labels}");
+            }
+            labels
+        };
+        let mut app = Dashboard::default();
+        app.desk.paths.push(root.clone());
+        app.desk.page = "Branches".into();
+        for width in [470., 1024.] {
+            assert!(render(&mut app, width).contains("No local branches yet"));
+            app.desk.branches.remote = true;
+            assert!(render(&mut app, width).contains("No remote branches"));
+            app.desk.branches.remote = false;
+        }
+        output(
+            &root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--no-gpg-sign",
+                "--allow-empty",
+                "-m",
+                "First commit",
+            ],
+        )
+        .unwrap();
+        app.pane.tab.clear();
+        for width in [470., 1024.] {
+            app.desk.page = "Branches".into();
+            assert!(render(&mut app, width).contains("First commit"));
+            app.desk.branches.filter = "missing".into();
+            assert!(render(&mut app, width).contains("No matching branches"));
+            app.desk.branches.filter.clear();
+            app.desk.page = "History".into();
+            app.extra.source = root.clone();
+            app.extra.graph_filtered = false;
+            assert!(render(&mut app, width).contains("No commits yet"));
+            app.extra.graph_filtered = true;
+            assert!(render(&mut app, width).contains("No matching commits"));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn branch_lifecycle_and_remote_tracking() {
         let root = std::env::temp_dir().join(format!("gd-branches-{}", std::process::id()));

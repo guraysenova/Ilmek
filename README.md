@@ -13,9 +13,18 @@
 
 Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built with Rust and egui. Point it at a folder and it finds the Git repositories inside. See the current branch, changed files and incoming and outgoing commits for each project in one view.
 
-[Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
+[Download v0.1.3](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.3) · [Changelog](CHANGELOG.md) · [Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
 
 ![Ilmek showing nine repositories with branch, changed files, ahead and behind counts and three checked projects](docs/images/workspace.png)
+
+## New in v0.1.3
+
+- **Link folders to categories.** Drop a trusted folder onto a sidebar category to find its repositories. Link as many folders as you need. Future rescans pick up new checkouts and respect repositories you removed from the category.
+- **Pull or push from Changes.** The header stays available when the working tree is clean. Select individual lines with the plus and minus markers in the diff.
+- **See which way commits will move.** Sync lists incoming and outgoing commits with both branch names. Conflicts tells you when the files are resolved but a merge, rebase or cherry-pick still needs to finish.
+- **Find the controls you need.** Common actions stay visible. Search other commands with Ctrl/Cmd+K or open Settings with Ctrl/Cmd+, and search by keyword.
+
+See the [full changelog](CHANGELOG.md) for upgrade notes, fixes and earlier releases. Screenshots use sample repositories.
 
 ## Where Ilmek helps
 
@@ -35,9 +44,17 @@ Imagine a product split across a web app, an API, a mobile client and several sh
 
 ## Review one repository
 
-Open a repository to stage individual lines, compare before and after images, write a commit message or inspect the history graph. Use the branch picker to switch quickly, or compare branches and review the merge direction before choosing a merge strategy.
+In **Changes**, compare the working tree with the index or the index with the last commit. Select a line in the gutter, Shift-click a range or stage a whole file. **Commit** uses only staged changes. **Pull** fast-forwards without rebasing or automatically stashing your work.
 
-![Ilmek comparing a feature branch with main before a merge](docs/images/branches.png)
+![Changes showing two staged files, three working-tree changes and selectable lines in a split diff](docs/images/changes.png)
+
+In **Sync**, choose **Fetch** to refresh the comparison. Here, three commits on `origin/main` are ready to pull and there is nothing to push.
+
+![Sync comparing origin/main with main and offering a reviewed fast-forward pull](docs/images/sync.png)
+
+In **Branches**, select a branch to see what a merge would bring into your current checkout. Review the commits and file summary before choosing a strategy. **History** lets you search messages and narrow the graph by author, date or branch.
+
+![Branches comparing four incoming commits from feature/search with main before a merge](docs/images/branches.png)
 
 ## Current limitations
 
@@ -60,8 +77,8 @@ cd Ilmek
 cargo run --locked --release
 ```
 
-1. Choose a trusted parent folder. Git commands may invoke hooks or credential helpers.
-2. Use **Rescan folders** to discover new repositories and fetch tracking information. Ilmek remembers the list across restarts.
+1. Choose a trusted parent folder or drop it onto the repository list. Drop it onto a sidebar category to group the repositories found inside. Git commands may invoke hooks or credential helpers.
+2. Use **Folders → Rescan folders** to discover new repositories and fetch tracking information. Ilmek remembers the list across restarts.
 3. Check a few repositories or make a category. Confirm the displayed count before your first batch action.
 
 No hosting account is required to work with local repositories. Configure Git credentials and upstream branches before syncing. Provider browsing, update checks and optional model requests use curl. The GitHub CLI enables device sign-in and advanced GitHub operations.

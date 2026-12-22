@@ -5,6 +5,7 @@
 ## Using Ilmek
 
 - [Overview and quick start](README.md) — install from source, compare capabilities and understand bulk Git actions
+- [Changelog](CHANGELOG.md) — release history, upgrade notes and package information
 - [User guide](docs/user-guide.md) — recursive discovery, categories, batch fetch, pull and push, line staging, graphical history, branch merges, tray controls and automation
 - [Hosting providers](docs/providers.md) — GitHub, GitLab, Bitbucket, Azure DevOps, Gitea, Forgejo, Codeberg, self-hosted accounts and generic Git URLs
 - [AI and MCP](docs/ai.md) — opt-in local and remote models, privacy, stdio setup and six read-only tools

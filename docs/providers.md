@@ -32,7 +32,7 @@ For a new clone, inspect the suggested URL and directory. Profiles use HTTPS by 
 
 ## Review work
 
-Choose **Reviews** on a browser row or open **Hosting → Reviews** inside a local repository. For a local repository, choose an account matching origin. Switch between pull requests and issues, then expand a title to see the available status, author, branches and description. Use the link to comment, approve or merge on the host. Lists show the first page of results. GitHub CLI’s existing Actions, Releases and other GitHub commands remain available with the CLI profile.
+Choose **Reviews** on a browser row. In a local repository, **Hosting** opens reviews directly for saved provider accounts. With the GitHub CLI profile, choose **Hosting → Reviews**. For a local repository, choose an account matching origin. Switch between pull requests and issues, then expand a title to see the available status, author, branches and description. Use the link to comment, approve or merge on the host. Lists show the first page of results. GitHub CLI’s Workflow runs, Releases and other GitHub commands remain available with the CLI profile.
 
 ## Account and credential boundaries
 

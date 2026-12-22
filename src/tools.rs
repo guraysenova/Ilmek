@@ -42,6 +42,8 @@ pub fn pool<T: Send>(
 #[derive(Default)]
 pub struct Extra {
     pub graph: Vec<Node>,
+    pub graph_error: Option<String>,
+    pub graph_filtered: bool,
     pub source: PathBuf,
     pub find: String,
     pub selected: String,
@@ -232,26 +234,63 @@ impl Dashboard {
         let p = self.desk.paths[0].clone();
         let e = &mut self.extra;
         let mut reload = e.source != p;
+        let mut more = false;
         ui.horizontal_wrapped(|ui| {
-            for (value, hint) in [
-                (&mut e.find, "Message"),
-                (&mut e.author, "Author"),
-                (&mut e.since, "Since YYYY-MM-DD"),
-                (&mut e.branch, "Branch or all refs"),
-            ] {
-                ui.add(
-                    egui::TextEdit::singleline(value)
-                        .desired_width(120.)
-                        .hint_text(hint),
-                );
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut e.find)
+                    .desired_width(185.)
+                    .hint_text("Search commit messages"),
+            );
+            reload |= search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let filters = [&e.author, &e.since, &e.branch]
+                .iter()
+                .filter(|value| !value.is_empty())
+                .count();
+            ui.menu_button(
+                if filters == 0 {
+                    "Filters".into()
+                } else {
+                    format!("Filters ({filters})")
+                },
+                |ui| {
+                    for (value, hint) in [
+                        (&mut e.author, "Author"),
+                        (&mut e.since, "Since YYYY-MM-DD"),
+                        (&mut e.branch, "Branch or all refs"),
+                    ] {
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .desired_width(200.)
+                                .hint_text(hint),
+                        );
+                    }
+                    if ui.button("Apply filters").clicked() {
+                        reload = true;
+                        ui.close_menu();
+                    }
+                },
+            );
+            reload |= ui.button("Search").clicked();
+            if (filters > 0 || !e.find.is_empty() || e.graph_filtered)
+                && ui.small_button("Clear filters").clicked()
+            {
+                e.find.clear();
+                e.branch.clear();
+                e.author.clear();
+                e.since.clear();
+                reload = true;
             }
-            reload |= ui.button("Load graph").clicked();
-            if ui.button("More").clicked() {
-                e.depth += 300;
-                reload = true
+            if e.graph.len() >= 300 + e.depth && ui.button("Load older").clicked() {
+                more = true;
+                reload = true;
             }
         });
         if reload && self.rx.is_none() {
+            e.depth = if more { e.depth + 300 } else { 0 };
+            e.graph_error = None;
+            e.graph_filtered = [&e.find, &e.author, &e.since, &e.branch]
+                .iter()
+                .any(|v| !v.is_empty());
             e.source = p.clone();
             e.graph.clear();
             e.detail = None;
@@ -289,6 +328,24 @@ impl Dashboard {
                 ));
             });
         }
+        if e.graph.is_empty() {
+            if self.rx.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading commits…");
+                });
+            } else if let Some(error) = &e.graph_error {
+                interface::state_panel(ui, "Could not load history", error);
+            } else if e.graph_filtered {
+                interface::state_panel(ui,"No matching commits","Clear filters to see all branches, or try a different message, author or date.");
+            } else {
+                interface::state_panel(ui,"No commits yet","Stage files in Changes and make your first commit. If this repository has a remote, fetch its branches in Branches.");
+            }
+            return;
+        }
+        if e.selected.is_empty() {
+            e.selected = e.graph[0].hash.clone();
+        }
         let colors = [
             GREEN,
             Color32::LIGHT_BLUE,
@@ -299,7 +356,7 @@ impl Dashboard {
         let width = e.graph.iter().map(|n| n.lane + 1).max().unwrap_or(1) as f32 * 15. + 25.;
         egui::ScrollArea::both()
             .id_salt("commits")
-            .max_height(155.)
+            .max_height((ui.ctx().screen_rect().height() * 0.25).clamp(145., 320.))
             .show_rows(ui, 24., e.graph.len(), |ui, range| {
                 for idx in range {
                     let n = &e.graph[idx];
@@ -345,18 +402,6 @@ impl Dashboard {
                     });
                 }
             });
-        if e.selected.is_empty() {
-            if let Some(n) = e.graph.first() {
-                e.selected = n.hash.clone();
-            } else {
-                ui.weak(if self.rx.is_some() {
-                    "Loading commits…"
-                } else {
-                    "No commits found."
-                });
-                return;
-            }
-        }
         ui.horizontal_wrapped(|ui| {
             ui.monospace(&e.selected[..8]);
             if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
@@ -374,12 +419,17 @@ impl Dashboard {
                     Err(e) => self.error = e,
                 }
             }
-            if ui.button("Copy SHA").clicked() {
-                ui.ctx().copy_text(e.selected.clone());
-            }
-            if ui.button("Use revision below").clicked() {
-                self.desk.use_revision(e.selected.clone())
-            }
+            ui.menu_button("Commit actions", |ui| {
+                if ui.button("Copy SHA").clicked() {
+                    ui.close_menu();
+                    ui.ctx().copy_text(e.selected.clone());
+                }
+                if ui.button("Use revision in action").clicked() {
+                    self.pane.extra = true;
+                    ui.close_menu();
+                    self.desk.use_revision(e.selected.clone())
+                }
+            });
         });
         match e
             .detail
@@ -410,13 +460,10 @@ impl Dashboard {
 }
 impl Dashboard {
     pub fn automation(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Automation and performance");
-        let n = self.workers();
+        let workers = self.workers();
         let prefs = &mut self.settings.prefs;
-        prefs.workers = n;
-        let mut dirty = ui
-            .add(egui::Slider::new(&mut prefs.workers, 1..=8).text("Concurrent repositories"))
-            .changed();
+        let mut dirty = false;
+        ui.strong("Background checks");
         ui.weak("Startup fetches saved repositories without scanning folders.");
         dirty |= ui
             .checkbox(
@@ -442,29 +489,59 @@ impl Dashboard {
                 "Fetch remote changes during scheduled checks",
             )
             .changed();
-        ui.label("While the app is running, scheduled pulls fast-forward only clean repositories on their current tracked branch. Review and conflict editing suspend automation.");
-        if ui
-            .add_enabled(
-                !self.settings.selected.is_empty(),
-                egui::Button::new("Enable scheduled pulls for current selection"),
-            )
-            .clicked()
-        {
-            prefs.auto_pull = self
-                .repos
-                .iter()
-                .filter(|p| self.settings.selected.contains(*p))
-                .cloned()
-                .collect();
-            dirty = true;
-        }
-        if ui.button("Disable all scheduled pulls").clicked() {
-            prefs.auto_pull.clear();
-            dirty = true
-        }
-        for p in &prefs.auto_pull {
-            ui.monospace(p.display().to_string());
-        }
+        ui.separator();
+        let total = prefs.auto_pull.len();
+        let summary = if total == 0 {
+            "Off".into()
+        } else if prefs.minutes == 0 {
+            format!("{total} configured · paused")
+        } else {
+            format!("{total} enabled")
+        };
+        egui::CollapsingHeader::new(format!("Scheduled pulls · {summary}"))
+            .id_salt("scheduled-pull-settings")
+            .show(ui, |ui| {
+                let selected = self
+                    .repos
+                    .iter()
+                    .filter(|p| self.settings.selected.contains(*p))
+                    .count();
+                ui.label("Pulls only fast-forward clean, tracked branches while Ilmek is running.");
+                ui.weak("Reviews and conflict editing pause automatic pulls.");
+                ui.label("Replacing the list includes checked repositories hidden by filters.");
+                if selected == 0 {
+                    ui.weak("Check repositories in the list to schedule pulls.");
+                } else if ui
+                    .button(format!("Use {selected} checked repositories"))
+                    .clicked()
+                {
+                    prefs.auto_pull = self
+                        .repos
+                        .iter()
+                        .filter(|p| self.settings.selected.contains(*p))
+                        .cloned()
+                        .collect();
+                    dirty = true;
+                }
+                if !prefs.auto_pull.is_empty() && ui.button("Disable all scheduled pulls").clicked()
+                {
+                    prefs.auto_pull.clear();
+                    dirty = true;
+                }
+                for p in &prefs.auto_pull {
+                    ui.monospace(p.display().to_string());
+                }
+            });
+        ui.collapsing("Performance", |ui| {
+            let mut value = workers;
+            if ui
+                .add(egui::Slider::new(&mut value, 1..=8).text("Concurrent repositories"))
+                .changed()
+            {
+                prefs.workers = value;
+                dirty = true;
+            }
+        });
         if dirty {
             self.persist()
         }

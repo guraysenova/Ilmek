@@ -14,6 +14,17 @@ pub struct Navigation {
     pub focus_actions: bool,
     pub settings_query: String,
 }
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // Use the bundled code font for symbols missing from the UI fonts.
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".into());
+    ctx.set_fonts(fonts);
+}
+
 pub fn accent(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
         GREEN
@@ -21,6 +32,36 @@ pub fn accent(ui: &Ui) -> Color32 {
         Color32::from_rgb(0, 104, 83)
     }
 }
+pub fn tab(ui: &mut Ui, active: bool, name: impl Into<String>) -> egui::Response {
+    let mut label = RichText::new(name.into()).strong();
+    if active {
+        label = label.color(if ui.visuals().dark_mode {
+            Color32::from_rgb(10, 34, 36)
+        } else {
+            Color32::WHITE
+        });
+    }
+    let button = Button::new(label)
+        .min_size(egui::vec2(68., 32.))
+        .selected(active);
+    if active {
+        ui.add(button.fill(accent(ui)).stroke(egui::Stroke::NONE))
+    } else {
+        ui.add(button.stroke(ui.visuals().widgets.noninteractive.bg_stroke))
+    }
+}
+
+pub fn state_panel(ui: &mut Ui, title: &str, detail: &str) {
+    egui::Frame::group(ui.style())
+        .inner_margin(18)
+        .fill(ui.visuals().faint_bg_color)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(title);
+            ui.label(detail);
+        });
+}
+
 pub fn primary(ui: &mut Ui, label: impl Into<String>) -> egui::Response {
     ui.add(
         Button::new(
@@ -37,11 +78,19 @@ fn select_range(
     anchor: Option<&PathBuf>,
     index: usize,
     checked: bool,
+    category: Option<&mut Category>,
 ) {
     let start = anchor
         .and_then(|a| paths.iter().position(|p| p == a))
         .unwrap_or(index);
-    for path in &paths[start.min(index)..=start.max(index)] {
+    let range = &paths[start.min(index)..=start.max(index)];
+    if let Some(category) = category {
+        for path in range {
+            category.set_member(path, checked);
+        }
+        return;
+    }
+    for path in range {
         if checked {
             set.insert(path.clone());
         } else {
@@ -144,10 +193,11 @@ impl Dashboard {
                     ui.label(RichText::new("Ilmek").strong().size(18.).color(accent(ui)));
                     ui.separator();
                     ui.add_enabled_ui(unlocked && self.rx.is_none(), |ui| {
-                        if ui
-                            .button(if home { "Repositories" } else { "Back to list" })
-                            .on_hover_text("Return to the repository list · Esc")
-                            .clicked()
+                        if !home
+                            && ui
+                                .button("Back to list")
+                                .on_hover_text("Return to the repository list · Esc")
+                                .clicked()
                         {
                             self.desk = Default::default()
                         }
@@ -164,14 +214,12 @@ impl Dashboard {
                         }
                         for (name, pages) in [
                             ("Hosting", &["GitHub browser", "Accounts"][..]),
-                            ("Manage", &["Activity", "Schedules", "Updates"][..]),
+                            ("Manage", &["Activity", "Schedules"][..]),
                         ] {
                             ui.menu_button(name, |ui| {
                                 for page in pages {
                                     let label = match *page {
-                                        "Updates" => "Check for updates",
                                         "Schedules" => "Workflows",
-                                        "Workspace" => "Folders & settings",
                                         "GitHub browser" => "Browse & clone",
                                         other => other,
                                     };
@@ -182,18 +230,7 @@ impl Dashboard {
                                     }
                                 }
                                 if name == "Manage" {
-                                    if ui
-                                        .button(if self.settings.prefs.light {
-                                            "Use dark theme"
-                                        } else {
-                                            "Use light theme"
-                                        })
-                                        .clicked()
-                                    {
-                                        self.settings.prefs.light ^= true;
-                                        self.persist();
-                                        ui.close_menu()
-                                    }
+                                    ui.separator();
                                     if ui.button("Keyboard shortcuts").clicked() {
                                         self.nav.help = true;
                                         ui.close_menu()
@@ -311,19 +348,22 @@ impl Dashboard {
             if !chosen.is_empty() {
                 ui.menu_button("Categories…", |ui| self.category_menu(ui, chosen));
             }
-            for label in ["Check all", "Clear", "Invert"] {
-                if ui.small_button(label).clicked() {
-                    for p in visible {
-                        let set = &mut self.settings.selected;
-                        if label == "Check all" || label == "Invert" && !set.contains(p) {
-                            set.insert(p.clone());
-                        } else {
-                            set.remove(p);
+            ui.menu_button("Selection", |ui| {
+                for label in ["Check all", "Clear", "Invert"] {
+                    if ui.small_button(label).clicked() {
+                        for p in visible {
+                            let set = &mut self.settings.selected;
+                            if label == "Check all" || label == "Invert" && !set.contains(p) {
+                                set.insert(p.clone());
+                            } else {
+                                set.remove(p);
+                            }
                         }
+                        self.persist();
+                        ui.close_menu();
                     }
-                    self.persist()
                 }
-            }
+            });
         });
         if visible.is_empty() {
             return;
@@ -334,13 +374,7 @@ impl Dashboard {
             self.nav.focus_actions = true
         }
         ui.horizontal_wrapped(|ui| {
-            let active = if chosen.is_empty() { visible } else { chosen };
-            let scope = if chosen.is_empty() {
-                "all shown"
-            } else {
-                "checked"
-            };
-            ui.add_enabled_ui(!chosen.is_empty(), |ui| {
+            if !chosen.is_empty() {
                 if ui
                     .button(format!("Pull checked ({})", chosen.len()))
                     .clicked()
@@ -353,13 +387,16 @@ impl Dashboard {
                 {
                     self.review(chosen.to_vec())
                 }
-            });
+            }
             ui.menu_button(format!("All shown ({})", visible.len()), |ui| {
                 for label in [
                     "Pull all",
                     "Push all",
                     "Commit all",
                     "Commit & push all",
+                    "New branch",
+                    "Switch branch",
+                    "Stash changes",
                     "More actions",
                 ] {
                     if ui.button(label).clicked() {
@@ -372,7 +409,10 @@ impl Dashboard {
                     }
                 }
             });
-            ui.menu_button(format!("Actions · {scope}"), |ui| {
+            if chosen.is_empty() {
+                return;
+            }
+            ui.menu_button("Actions · checked", |ui| {
                 for label in [
                     "Commit all",
                     "Commit & push all",
@@ -382,7 +422,7 @@ impl Dashboard {
                     "More actions",
                 ] {
                     if ui.button(label).clicked() {
-                        self.quick(active.to_vec(), label);
+                        self.quick(chosen.to_vec(), label);
                         ui.close_menu()
                     }
                 }
@@ -408,9 +448,6 @@ impl Dashboard {
         }
     }
     fn row_menu(&mut self, ui: &mut Ui, p: &Path) {
-        ui.menu_button("Categories…", |ui| {
-            self.category_menu(ui, &[p.to_owned()])
-        });
         for item in [
             "Changes",
             "History",
@@ -419,31 +456,63 @@ impl Dashboard {
             "Pull",
             "Push",
             "Commit all",
-            "Open folder",
-            "Terminal",
-            "Copy path",
-            "Copy branch",
         ] {
+            if item == "Conflicts" && !self.has_conflicts(p) {
+                continue;
+            }
+            if item == "Pull" {
+                ui.separator();
+            }
             if ui.button(item).clicked() {
                 let paths = vec![p.to_owned()];
                 match item {
                     "Pull" => self.start(paths, false),
                     "Push" => self.review(paths),
                     "Commit all" => self.quick(paths, item),
-                    "Open folder" => desk::folder(p, false),
-                    "Terminal" => desk::folder(p, true),
-                    "Copy path" => ui.ctx().copy_text(p.display().to_string()),
-                    "Copy branch" => {
-                        if let Some(Ok(info)) = self.details.get(p) {
-                            ui.ctx().copy_text(info.branch.clone())
-                        }
-                    }
                     _ => self.open_desk(paths, item),
                 }
                 ui.close_menu()
             }
         }
         ui.separator();
+        ui.menu_button("Categories…", |ui| {
+            self.category_menu(ui, &[p.to_owned()])
+        });
+        ui.menu_button("Open or copy", |ui| self.location_menu(ui, p));
+        ui.menu_button("Remove or ignore", |ui| self.removal_menu(ui, p));
+    }
+    pub fn has_conflicts(&self, path: &Path) -> bool {
+        matches!(self.details.get(path), Some(Ok(info)) if info.conflicts)
+    }
+    pub fn location_menu(&mut self, ui: &mut Ui, p: &Path) {
+        for label in [
+            "Open folder",
+            "Open terminal",
+            "Open in VS Code",
+            "Copy path",
+        ] {
+            if ui.button(label).clicked() {
+                match label {
+                    "Open folder" => desk::folder(p, false),
+                    "Open terminal" => desk::folder(p, true),
+                    "Open in VS Code" => {
+                        if let Err(e) = std::process::Command::new("code").arg(p).spawn() {
+                            self.error = e.to_string()
+                        }
+                    }
+                    _ => ui.ctx().copy_text(p.display().to_string()),
+                }
+                ui.close_menu()
+            }
+        }
+        if let Some(Ok(info)) = self.details.get(p) {
+            if !info.branch.is_empty() && ui.button("Copy branch").clicked() {
+                ui.ctx().copy_text(info.branch.clone());
+                ui.close_menu()
+            }
+        }
+    }
+    fn removal_menu(&mut self, ui: &mut Ui, p: &Path) {
         if ui
             .button("Remove from list")
             .on_hover_text("Hide until the next scan. Files stay on disk.")
@@ -466,6 +535,7 @@ impl Dashboard {
             self.ignore_folder(p.to_owned());
             ui.close_menu();
         }
+        ui.separator();
         if ui.button("Delete local repository…").clicked() {
             self.preview_delete(p.to_owned());
             ui.close_menu();
@@ -491,7 +561,7 @@ impl Dashboard {
                 } else if self.settings.root.is_none() {
                     ui.heading("Add your projects");
                     ui.label(
-                        "Choose a parent folder to find Git repositories in all of its subfolders.",
+                        "Choose or drop a parent folder to find Git repositories in all of its subfolders.",
                     );
                 } else if self.repos.is_empty() {
                     ui.heading("No saved repositories");
@@ -601,13 +671,17 @@ impl Dashboard {
                                         } else {
                                             None
                                         };
-                                        let set = if self.editing {
+                                        let category = self.editing.then(|| {
                                             &mut self.settings.categories[self.category.unwrap()]
-                                                .members
-                                        } else {
-                                            &mut self.settings.selected
-                                        };
-                                        select_range(set, visible, anchor, index, checked);
+                                        });
+                                        select_range(
+                                            &mut self.settings.selected,
+                                            visible,
+                                            anchor,
+                                            index,
+                                            checked,
+                                            category,
+                                        );
                                         self.nav.anchor = Some(p.clone());
                                         dirty = true
                                     }
@@ -814,9 +888,9 @@ mod tests {
     fn range_respects_filtered_order() {
         let paths = ["b", "a", "c"].map(PathBuf::from);
         let mut checked = BTreeSet::from([PathBuf::from("hidden")]);
-        select_range(&mut checked, &paths, Some(&paths[2]), 0, true);
+        select_range(&mut checked, &paths, Some(&paths[2]), 0, true, None);
         assert_eq!(checked.len(), 4);
-        select_range(&mut checked, &paths, Some(&paths[0]), 1, false);
+        select_range(&mut checked, &paths, Some(&paths[0]), 1, false, None);
         assert!(checked.contains(&paths[2]));
         assert!(checked.contains(Path::new("hidden")));
     }
@@ -834,11 +908,25 @@ mod tests {
 
 #[test]
 fn narrow_and_wide_lists_fit() {
-    for width in [470., 920.] {
+    for (width, editing) in [(470., false), (920., false), (470., true), (920., true)] {
         let ctx = egui::Context::default();
         let mut app = Dashboard::default();
         let root = PathBuf::from("/sample");
         let p = root.join("long-project-name".repeat(10));
+        ctx.set_visuals(if width == 470. {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+        if editing {
+            app.category = Some(0);
+            app.editing = true;
+            app.settings.categories.push(Category {
+                name: "Work".into(),
+                folders: BTreeSet::from([p.clone()]),
+                ..Default::default()
+            });
+        }
         app.settings.root = Some(root);
         app.repos.push(p.clone());
         app.details.insert(
@@ -867,4 +955,19 @@ fn narrow_and_wide_lists_fit() {
             });
         });
     }
+}
+
+#[test]
+fn interface_symbols_have_glyphs() {
+    let ctx = egui::Context::default();
+    configure_fonts(&ctx);
+    let _ = ctx.run(Default::default(), |ctx| {
+        let missing: String = ctx.fonts(|fonts| {
+            "·…→•⌘▼×−★☆↑↓↗‹"
+                .chars()
+                .filter(|&c| !fonts.has_glyph(&egui::FontId::proportional(14.), c))
+                .collect()
+        });
+        assert!(missing.is_empty(), "Missing glyphs: {missing}");
+    });
 }

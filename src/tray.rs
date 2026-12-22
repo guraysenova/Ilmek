@@ -30,11 +30,7 @@ const SYNC_MENU: [(&str, &str); 3] = [("Fetch", "fetch-"), ("Pull", ""), ("Push"
 fn menu_labels(app: &Dashboard) -> Vec<String> {
     let mut labels = vec![format!("Pull all ({})", app.repos.len())];
     for c in &app.settings.categories {
-        labels.push(format!(
-            "{} ({})",
-            c.name,
-            app.repos.iter().filter(|p| c.members.contains(*p)).count()
-        ))
+        labels.push(format!("{} ({})", c.name, c.count(&app.repos)))
     }
     labels
 }
@@ -132,6 +128,8 @@ impl Native {
             .with_tooltip("Ilmek")
             .build()
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        macos::use_native_menu_tracking(&icon);
         Ok(Self {
             _icon: icon,
             filters,
@@ -420,13 +418,12 @@ impl Dashboard {
         if instance::take_show(ctx) {
             show(ctx);
         }
-        let labels = if self.settings.prefs.options.tray
-            && (self.studio.tray_labels.is_empty() || (free && !self.editing))
-        {
-            menu_labels(self)
-        } else {
-            self.studio.tray_labels.clone()
-        };
+        let labels =
+            if self.settings.prefs.options.tray && (self.studio.tray_labels.is_empty() || free) {
+                menu_labels(self)
+            } else {
+                self.studio.tray_labels.clone()
+            };
         let changed = labels != self.studio.tray_labels;
         if changed {
             self.studio.tray = None;
@@ -844,6 +841,8 @@ fn tray_push_templates() {
     };
     app.settings.categories.push(Category {
         name: "Tools".into(),
+        folders: Default::default(),
+        excluded_members: Default::default(),
         members: BTreeSet::from([p.clone()]),
         defaults: Defaults {
             title: "Category {repo}".into(),
@@ -1077,3 +1076,6 @@ fn tray_filters_count_repositories_and_clear_unrelated_constraints() {
     app.repos.clear();
     assert_eq!(status_counts(&app), [0; 3]);
 }
+
+#[cfg(target_os = "macos")]
+mod macos;

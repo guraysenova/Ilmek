@@ -1032,7 +1032,7 @@ impl Dashboard {
         if local {
             self.account_picker(ui);
             if self.providers.origin_missing {
-                ui.weak("Select an account matching the origin remote to see reviews.");
+                interface::state_panel(ui,"Reviews unavailable","Choose an account that supports reviews and matches the origin URL. Check More → Remotes if origin is missing.");
                 if ui.small_button("Recheck origin").clicked() {
                     self.providers.origin_missing = false;
                 }
@@ -1046,7 +1046,7 @@ impl Dashboard {
             let key =
                 profile.map_or_else(|| library::github_key(&origin), |p| p.local_key(&origin));
             if key.is_none() || profile.is_some_and(|p| p.kind == Generic) {
-                ui.label("Choose an account matching this repository’s origin.");
+                interface::state_panel(ui,"Reviews unavailable","Choose an account that supports reviews and matches the origin URL. Check More → Remotes if origin is missing.");
                 self.providers.origin_missing = true;
                 return;
             }
@@ -1122,11 +1122,21 @@ impl Dashboard {
             return;
         }
         if !s.review_error.is_empty() {
-            ui.colored_label(ui.visuals().warn_fg_color, &s.review_error);
+            interface::state_panel(ui, "Could not load reviews", &s.review_error);
             return;
         }
         if s.cards.is_empty() {
-            ui.weak("No items returned for this repository.");
+            let title = match (s.issues, kind) {
+                (true, Azure) => "No work items returned",
+                (true, _) => "No issues returned",
+                (false, Gitlab) => "No merge requests returned",
+                _ => "No pull requests returned",
+            };
+            interface::state_panel(
+                ui,
+                title,
+                "Refresh to check for new items or switch accounts to review another project.",
+            );
             return;
         }
         ui.small("Recent items · expand a title to preview details");

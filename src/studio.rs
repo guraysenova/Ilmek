@@ -91,6 +91,8 @@ pub struct State {
     pub update_time: Option<Instant>,
     pub update_rx: Option<Receiver<String>>,
     pub github: Vec<serde_json::Value>,
+    pub outstanding: usize,
+    pub card_errors: Vec<String>,
     pub topic: String,
     pub query: String,
     pub loaded: PathBuf,
@@ -98,33 +100,63 @@ pub struct State {
 }
 impl Dashboard {
     pub fn layouts(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Layout presets");
+        ui.strong("Repository list");
+        let default_sort = if self.settings.prefs.sort {
+            "Name"
+        } else {
+            "Path"
+        };
         let opts = &mut self.settings.prefs.options;
         let mut dirty = false;
+        let l = &mut opts.layout;
+        dirty |= ui.checkbox(&mut l.compact, "Compact rows").changed();
+        let mut side = if l.hide {
+            "Hidden"
+        } else if l.right {
+            "Right"
+        } else {
+            "Left"
+        };
+        egui::ComboBox::from_label("Sidebar")
+            .selected_text(side)
+            .show_ui(ui, |ui| {
+                for label in ["Left", "Right", "Hidden"] {
+                    if ui.selectable_value(&mut side, label, label).changed() {
+                        l.hide = side == "Hidden";
+                        l.right = side == "Right";
+                        dirty = true;
+                    }
+                }
+            });
         ui.horizontal_wrapped(|ui| {
-            for (name, layout) in &opts.layouts {
-                if ui.button(name).clicked() {
-                    opts.layout = layout.clone();
-                    dirty = true
+            egui::ComboBox::from_label("Order by")
+                .selected_text(if l.sort.is_empty() {
+                    default_sort
+                } else {
+                    &l.sort
+                })
+                .show_ui(ui, |ui| {
+                    for label in ["Path", "Name", "Branch", "Changes", "Ahead", "Behind"] {
+                        dirty |= ui
+                            .selectable_value(&mut l.sort, label.into(), label)
+                            .changed();
+                    }
+                });
+            dirty |= ui.checkbox(&mut l.reverse, "Reverse").changed();
+        });
+        ui.collapsing("Visible details", |ui| {
+            for (hidden, label) in [
+                (&mut l.no_path, "Directory"),
+                (&mut l.no_status, "Status line"),
+                (&mut l.no_tabs, "Recent tabs"),
+            ] {
+                let mut visible = !*hidden;
+                if ui.checkbox(&mut visible, label).changed() {
+                    *hidden = !visible;
+                    dirty = true;
                 }
             }
-            if ui.button("Restore default").clicked() {
-                opts.layout = Layout::default();
-                dirty = true
-            }
         });
-        let l = &mut opts.layout;
-        for (flag, label) in [
-            (&mut l.right, "Categories on right"),
-            (&mut l.hide, "Hide categories"),
-            (&mut l.compact, "Compact rows"),
-            (&mut l.no_path, "Hide directory"),
-            (&mut l.no_status, "Hide status line"),
-            (&mut l.no_tabs, "Hide recent tabs"),
-            (&mut l.reverse, "Reverse order"),
-        ] {
-            dirty |= ui.checkbox(flag, label).changed()
-        }
         if l.scale == 0 {
             l.scale = 100
         }
@@ -135,36 +167,51 @@ impl Dashboard {
             ui.label("Selection color");
             dirty |= ui.color_edit_button_srgb(&mut l.accent).changed()
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Order by");
-            for label in ["Path", "Name", "Branch", "Changes", "Ahead", "Behind"] {
-                dirty |= ui
-                    .selectable_value(&mut l.sort, label.into(), label)
-                    .changed()
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.studio.layout_name).hint_text("Preset name"),
-            );
-            let name = self.studio.layout_name.trim();
-            if !name.is_empty() && ui.button("Save preset").clicked() {
-                opts.layouts.insert(name.into(), l.clone());
-                dirty = true
-            }
-            if opts.layouts.contains_key(name) && ui.button("Delete preset").clicked() {
-                opts.layouts.remove(name);
-                dirty = true
-            }
+        ui.collapsing("Layout presets", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (name, layout) in &opts.layouts {
+                    if ui.button(name).clicked() {
+                        opts.layout = layout.clone();
+                        dirty = true
+                    }
+                }
+                if ui.button("Restore default").clicked() {
+                    opts.layout = Layout::default();
+                    dirty = true
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.studio.layout_name)
+                        .hint_text("Preset name"),
+                );
+                let name = self.studio.layout_name.trim();
+                if !name.is_empty() && ui.button("Save preset").clicked() {
+                    opts.layouts.insert(name.into(), opts.layout.clone());
+                    dirty = true
+                }
+                if opts.layouts.contains_key(name) && ui.button("Delete preset").clicked() {
+                    opts.layouts.remove(name);
+                    dirty = true
+                }
+            });
         });
         if dirty {
             self.persist()
         }
     }
     pub fn scheduled_ui(&mut self, ui: &mut egui::Ui) {
-        ui.separator();
-        ui.heading("Workflow schedules");
-        ui.label("Save a workflow in a repository first. Schedules use a snapshot of the selected paths and command templates. Changes require review.");
+        if self.settings.prefs.recipes.is_empty()
+            && self.settings.prefs.options.schedules.is_empty()
+            && self.studio.draft.template.is_empty()
+        {
+            interface::state_panel(ui, "No workflows yet",
+                "Open a repository, choose a Git action and save it under Saved workflows. Then check the repositories to schedule and return here.");
+            return;
+        }
+        ui.weak(
+            "Schedules keep a copy of the selected paths and commands. Changes require review.",
+        );
         let d = &mut self.studio.draft;
         let mut dirty = false;
         let mut review = None;
@@ -262,13 +309,17 @@ impl Dashboard {
                     {
                         review = Some(i)
                     }
-                    if ui.button("Copy to editor").clicked() {
-                        *d = s.clone();
-                        d.waiting = false;
-                    }
-                    if ui.button("Delete").clicked() {
-                        delete = Some(i)
-                    }
+                    ui.menu_button("More", |ui| {
+                        if ui.button("Copy to editor").clicked() {
+                            *d = s.clone();
+                            d.waiting = false;
+                            ui.close_menu();
+                        }
+                        if ui.button("Delete schedule").clicked() {
+                            delete = Some(i);
+                            ui.close_menu();
+                        }
+                    });
                 });
                 ui.collapsing(
                     format!("{} repositories · {}", s.paths.len(), s.template),
@@ -388,19 +439,35 @@ impl Dashboard {
         let mut chosen = None;
         let page = self.desk.page.clone();
         let st = &mut self.studio;
-        let mut reload = st.loaded != p || st.topic != page;
+        let changed = st.loaded != p || st.topic != page;
+        if changed {
+            st.query.clear();
+        }
+        let mut reload = changed;
         ui.horizontal_wrapped(|ui| {
-            ui.heading(&page);
-            ui.add(
-                egui::TextEdit::singleline(&mut st.query)
-                    .hint_text("Filter by title, author or state"),
-            );
+            ui.heading(if page == "Actions" {
+                "Workflow runs"
+            } else {
+                page.as_str()
+            });
+            if !changed && !st.github.is_empty() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.query)
+                        .desired_width(185.)
+                        .hint_text("Filter results"),
+                );
+                if !st.query.is_empty() && ui.small_button("Clear filter").clicked() {
+                    st.query.clear();
+                }
+            }
             reload |= ui.button("Reload").clicked();
         });
         if reload && self.rx.is_none() {
             st.loaded = p.clone();
             st.topic = page.clone();
             st.github.clear();
+            st.card_errors.clear();
+            st.outstanding = targets.len();
             st.card.clear();
             let (tx, rx) = channel();
             self.rx = Some(rx);
@@ -428,23 +495,71 @@ impl Dashboard {
                     let _ = tx.send(Event::Cards(data));
                 });
             });
-            return;
+        }
+        if st.outstanding > 0 {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Loading {}…", st.topic.to_lowercase()));
+            });
+        }
+        if !st.card_errors.is_empty() {
+            let title = if st.github.is_empty() && st.outstanding == 0 {
+                format!("Could not load {}", st.topic.to_lowercase())
+            } else {
+                format!("{} repositories failed to load", st.card_errors.len())
+            };
+            interface::state_panel(ui,&title,"Check GitHub CLI sign-in under Hosting → Accounts and confirm repository access. Then reload.");
+            ui.collapsing("Error details", |ui| {
+                for error in &st.card_errors {
+                    ui.label(error);
+                }
+            });
         }
         if st.github.is_empty() {
-            ui.weak("No entries loaded");
+            if st.outstanding == 0 && st.card_errors.is_empty() {
+                let (title, detail) = match st.topic.as_str() {
+                    "Pull requests" => (
+                        "No open pull requests",
+                        "Choose Create PR to propose changes from a published branch.",
+                    ),
+                    "Issues" => (
+                        "No open issues",
+                        "Choose New issue to report a problem or track work.",
+                    ),
+                    "Actions" => (
+                        "No workflow runs",
+                        "Choose Workflows to check which GitHub Actions workflows are available.",
+                    ),
+                    _ => (
+                        "No releases yet",
+                        "Choose Draft release to prepare release notes for an existing tag.",
+                    ),
+                };
+                interface::state_panel(ui, title, detail);
+            }
+            return;
+        }
+        let query = st.query.trim().to_lowercase();
+        let rows: Vec<_> = st
+            .github
+            .iter()
+            .filter(|row| query.is_empty() || row.to_string().to_lowercase().contains(&query))
+            .collect();
+        if rows.is_empty() {
+            if st.outstanding == 0 {
+                interface::state_panel(
+                    ui,
+                    "No matching results",
+                    "Clear the filter to see all loaded items.",
+                );
+            }
+            return;
         }
         egui::ScrollArea::vertical()
             .id_salt("github-list")
             .max_height(340.)
             .show(ui, |ui| {
-                for row in &st.github {
-                    if !row
-                        .to_string()
-                        .to_lowercase()
-                        .contains(&st.query.to_lowercase())
-                    {
-                        continue;
-                    }
+                for row in rows {
                     let get = |key: &str| row[key].as_str().unwrap_or("");
                     let id = row["number"]
                         .as_u64()
@@ -479,7 +594,7 @@ impl Dashboard {
                                     match state {
                                         "failure" | "cancelled" => Color32::LIGHT_RED,
                                         "Draft" | "in_progress" => Color32::GOLD,
-                                        _ => GREEN,
+                                        _ => interface::accent(ui),
                                     },
                                     state,
                                 );
@@ -497,32 +612,34 @@ impl Dashboard {
                                     ui.hyperlink_to("Open ↗", get("url"));
                                 }
                             });
-                            ui.horizontal_wrapped(|ui| {
-                                for text in [
-                                    row["author"]["login"].as_str().unwrap_or(""),
-                                    get("headRefName"),
-                                    get("baseRefName"),
-                                    get("workflowName"),
-                                    get("headBranch"),
-                                    get("createdAt"),
-                                    get("publishedAt"),
-                                ] {
-                                    if !text.is_empty() {
-                                        ui.weak(text);
-                                    }
-                                }
-                                if let Some(labels) = row["labels"].as_array() {
-                                    for label in labels {
-                                        ui.colored_label(
-                                            Color32::LIGHT_BLUE,
-                                            label["name"].as_str().unwrap_or(""),
-                                        );
-                                    }
-                                }
-                            });
                             if st.card == card {
-                                ui.label(get("body"));
                                 ui.horizontal_wrapped(|ui| {
+                                    for text in [
+                                        row["author"]["login"].as_str().unwrap_or(""),
+                                        get("headRefName"),
+                                        get("baseRefName"),
+                                        get("workflowName"),
+                                        get("headBranch"),
+                                        get("createdAt"),
+                                        get("publishedAt"),
+                                    ] {
+                                        if !text.is_empty() {
+                                            ui.weak(text);
+                                        }
+                                    }
+                                    if let Some(labels) = row["labels"].as_array() {
+                                        for label in labels {
+                                            ui.colored_label(
+                                                Color32::LIGHT_BLUE,
+                                                label["name"].as_str().unwrap_or(""),
+                                            );
+                                        }
+                                    }
+                                });
+                                if !get("body").is_empty() {
+                                    ui.label(get("body"));
+                                }
+                                ui.menu_button("Item actions", |ui| {
                                     for line in include_str!("actions.txt").lines() {
                                         let mut parts = line.split('|');
                                         if parts.next() != Some(st.topic.as_str()) {
@@ -546,6 +663,7 @@ impl Dashboard {
                                                 .into(),
                                                 id.clone(),
                                             );
+                                            ui.close_menu();
                                             self.desk.action = template.into();
                                             self.desk.search.clear();
                                         }
@@ -617,6 +735,72 @@ mod tests {
         assert!(saved.layouts["wide"].right);
         assert_eq!(saved.layout.sort, "Branch");
     }
+    #[test]
+    fn hosting_distinguishes_empty_loading_errors_and_filters() {
+        let mut app = Dashboard::default();
+        app.desk.paths.push("demo".into());
+        app.studio.loaded = "demo".into();
+        app.desk.page = "Issues".into();
+        app.studio.topic = "Issues".into();
+        for (width, theme) in [
+            (470., egui::Visuals::light()),
+            (1024., egui::Visuals::dark()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(theme);
+            for state in [
+                "Loading issues…",
+                "Could not load issues",
+                "No open issues",
+                "No matching results",
+            ] {
+                app.studio.outstanding = usize::from(state.starts_with("Loading"));
+                app.studio.card_errors.clear();
+                app.studio.github.clear();
+                app.studio.query.clear();
+                if state.starts_with("Could") {
+                    app.studio.card_errors.push("offline".into());
+                }
+                if state.starts_with("No matching") {
+                    app.studio
+                        .github
+                        .push(serde_json::json!({"title":"demo","number":2}));
+                    app.studio.query = "missing".into();
+                }
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 720.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+                    },
+                );
+                let labels: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            Some(t.galley.text())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert!(labels.contains(&state), "{labels:?}");
+                assert!(labels.contains(&"New issue"));
+                assert_eq!(
+                    labels.contains(&"No open issues"),
+                    state == "No open issues"
+                );
+                assert!(app.rx.is_none());
+            }
+        }
+    }
+
     #[test]
     fn cards_ui() {
         let ctx = egui::Context::default();

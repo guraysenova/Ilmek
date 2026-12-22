@@ -4,6 +4,7 @@ use egui::{Align, Button, Layout, ScrollArea, TextEdit, Ui};
 pub struct Pane {
     pub tab: String,
     pub items: Vec<String>,
+    load_error: Option<String>,
     pub query: String,
     pub file: String,
     pub staged: bool,
@@ -92,6 +93,12 @@ fn staging(p: &Path, unstage: bool, file: Option<&str>) -> Vec<String> {
     args.extend(["--", file.unwrap_or(".")]);
     args.into_iter().map(String::from).collect()
 }
+fn pull_command() -> Vec<String> {
+    std::iter::once("git")
+        .chain(PULL_ARGS)
+        .map(String::from)
+        .collect()
+}
 fn commit(title: &str, body: &str, push: bool) -> Vec<Vec<String>> {
     let mut args = vec![
         "git".to_owned(),
@@ -127,8 +134,67 @@ impl Dashboard {
         self.pane.file.clear();
         self.pane.extra = false;
     }
+    pub fn sync_buttons(&mut self, ui: &mut Ui, path: &Path) {
+        let locked = self.show_conflict_tab();
+        let pull = ui
+            .add_enabled(!locked, Button::new("Pull"))
+            .on_hover_text("Fast-forward from upstream without rebasing or stashing")
+            .clicked();
+        let push = ui
+            .add_enabled(!locked, Button::new("Push"))
+            .on_hover_text("Push existing commits only")
+            .clicked();
+        if ui
+            .button("Reload")
+            .on_hover_text("Refresh local changes without fetching")
+            .clicked()
+        {
+            let (tx, rx) = channel();
+            let p = path.to_owned();
+            self.rx = Some(rx);
+            thread::spawn(move || {
+                let _ = tx.send(Event::Status(p.clone(), inspect(&p, false)));
+                let _ = tx.send(Event::Files(p.clone(), desk::changes(&p)));
+            });
+            return;
+        }
+        let command = if pull {
+            pull_command()
+        } else if push {
+            vec!["git".into(), "push".into()]
+        } else {
+            return;
+        };
+        self.error.clear();
+        self.desk.pending = vec![(path.to_owned(), vec![command])];
+        self.run_jobs();
+    }
     pub fn split_changes(&mut self, ui: &mut Ui) {
         let p = self.desk.paths[0].clone();
+        if self.desk.files.is_empty() {
+            self.pane.file.clear();
+            self.pane.text = None;
+            match self.details.get(&p) {
+                Some(Ok(info)) if info.changed == 0 => {
+                    let detail = match info.counts {
+                        Some((0,0)) => "Your branch matches its last fetched upstream. Open History to review commits.",
+                        Some((0,_)) => "Incoming commits are available. Pull to fast-forward this branch.",
+                        Some((_,0)) => "You have local commits ready to push. Review them in History.",
+                        Some(_) => "Your branch and its upstream have diverged. Open Sync to review both sides.",
+                        None if info.upstream.is_none() => "No upstream is configured. Make your first change or open Branches to publish this branch.",
+                        None => "Open History to review commits or edit a file and reload to see changes.",
+                    };
+                    interface::state_panel(ui, "Working tree clean", detail);
+                }
+                Some(Err(error)) => interface::state_panel(ui, "Status unavailable", error),
+                _ => interface::state_panel(
+                    ui,
+                    "No changed files to display",
+                    "Reload to check the working tree, or open History to review commits.",
+                ),
+            }
+            return;
+        }
         let mut job = None;
         let mut resolve = None;
         let mut line_result = None;
@@ -176,24 +242,20 @@ impl Dashboard {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left, h), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.nav.file_filter)
-                            .desired_width((left - 88.).max(70.))
-                            .hint_text("Find changed files"),
-                    );
-                    if ui.button("Reload").clicked() {
-                        self.desk.files = desk::changes(&p);
-                        pane.text = None;
-                        self.details.insert(p.clone(), inspect(&p, false));
-                    }
-                });
+                ui.add(
+                    TextEdit::singleline(&mut self.nav.file_filter)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Find changed files"),
+                );
                 ScrollArea::vertical()
                     .id_salt("index")
                     .auto_shrink([false, false])
                     .max_height(h - 205.)
                     .show(ui, |ui| {
                         for (group, n) in [(false, working), (true, staged)] {
+                            if n == 0 {
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 ui.strong(format!(
                                     "{}  {n}",
@@ -202,7 +264,7 @@ impl Dashboard {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add_enabled(
-                                            n > 0 && !locked,
+                                            !locked,
                                             Button::new(if group {
                                                 "Unstage all"
                                             } else {
@@ -239,86 +301,93 @@ impl Dashboard {
                                             fill
                                         })
                                         .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let caption = change_label(code, group);
-                                                let action = if conflicted(code) {
-                                                    "Resolve"
-                                                } else if group {
-                                                    "Unstage"
-                                                } else {
-                                                    "Stage"
-                                                };
-                                                let width = (ui.available_width() - 74.).max(70.);
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(width, 34.),
-                                                    Layout::top_down(Align::Min),
-                                                    |ui| {
-                                                        ui.set_width(width);
-                                                        let name =
-                                                            file.rsplit('/').next().unwrap_or(file);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(name).strong(),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                        let dir = file
-                                                            .rsplit_once('/')
-                                                            .map_or("", |v| v.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{caption}   {dir}"
-                                                                ))
-                                                                .small()
-                                                                .color(if group {
-                                                                    green
-                                                                } else {
-                                                                    ui.visuals().text_color()
-                                                                }),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                                let area = egui::Rect::from_min_size(
-                                                    ui.min_rect().min,
-                                                    egui::vec2(width, 36.),
-                                                );
-                                                if ui
-                                                    .interact(
-                                                        area,
-                                                        ui.id().with("choose"),
-                                                        egui::Sense::click(),
-                                                    )
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .on_hover_text(file)
-                                                    .clicked()
-                                                {
-                                                    pane.file = file.clone();
-                                                    pane.staged = group;
-                                                    pane.text = None
-                                                }
-                                                if ui.small_button(action).clicked() {
-                                                    if conflicted(code) {
-                                                        resolve = Some(file.clone())
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), 36.),
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let caption = change_label(code, group);
+                                                    let action = if conflicted(code) {
+                                                        "Resolve"
+                                                    } else if group {
+                                                        "Unstage"
                                                     } else {
-                                                        job = Some(vec![staging(
-                                                            &p,
-                                                            group,
-                                                            Some(file),
-                                                        )]);
+                                                        "Stage"
+                                                    };
+                                                    let clicked = ui.small_button(action).clicked();
+                                                    let width = ui.available_width();
+                                                    let area = ui
+                                                        .allocate_ui_with_layout(
+                                                            egui::vec2(width, 34.),
+                                                            Layout::top_down(Align::Min),
+                                                            |ui| {
+                                                                ui.set_width(width);
+                                                                let name = file
+                                                                    .rsplit('/')
+                                                                    .next()
+                                                                    .unwrap_or(file);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(name)
+                                                                            .strong(),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                                let dir = file
+                                                                    .rsplit_once('/')
+                                                                    .map_or("", |v| v.0);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(format!(
+                                                                            "{caption}   {dir}"
+                                                                        ))
+                                                                        .small()
+                                                                        .color(if group {
+                                                                            green
+                                                                        } else {
+                                                                            ui.visuals()
+                                                                                .text_color()
+                                                                        }),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            },
+                                                        )
+                                                        .response
+                                                        .rect;
+                                                    if ui
+                                                        .interact(
+                                                            area,
+                                                            ui.id().with("choose"),
+                                                            egui::Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(file)
+                                                        .clicked()
+                                                    {
                                                         pane.file = file.clone();
-                                                        pane.staged = !group
+                                                        pane.staged = group;
+                                                        pane.text = None
                                                     }
-                                                }
-                                            });
+                                                    if clicked {
+                                                        if conflicted(code) {
+                                                            resolve = Some(file.clone())
+                                                        } else {
+                                                            job = Some(vec![staging(
+                                                                &p,
+                                                                group,
+                                                                Some(file),
+                                                            )]);
+                                                            pane.file = file.clone();
+                                                            pane.staged = !group
+                                                        }
+                                                    }
+                                                },
+                                            );
                                         });
                                 });
                             }
-                        }
-                        if self.desk.files.is_empty() {
-                            ui.weak("Working tree clean");
                         }
                     });
                 ui.separator();
@@ -385,13 +454,6 @@ impl Dashboard {
                             pane.committing = true;
                         }
                     });
-                    if ui
-                        .add_enabled(!locked, Button::new("Push"))
-                        .on_hover_text("Push existing commits only")
-                        .clicked()
-                    {
-                        job = Some(vec![vec!["git".into(), "push".into()]])
-                    }
                 });
                 if locked {
                     ui.colored_label(Color32::LIGHT_RED, "Resolve conflicts first");
@@ -416,14 +478,6 @@ impl Dashboard {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(remaining);
-                    if pane.file.is_empty() {
-                        ui.add_space(80.);
-                        ui.vertical_centered(|ui| {
-                            ui.heading("No pending changes");
-                            ui.weak("Select History to inspect previous commits.");
-                        });
-                        return;
-                    }
                     let new = self
                         .desk
                         .files
@@ -614,7 +668,11 @@ impl Dashboard {
             _ => return,
         };
         ui.horizontal_wrapped(|ui| {
-            ui.strong(page);
+            ui.heading(if page == "Advanced" {
+                "Worktrees & tools"
+            } else {
+                page
+            });
             ui.weak(help);
             if ui.small_button("Reload").clicked() {
                 self.pane.tab.clear()
@@ -623,6 +681,7 @@ impl Dashboard {
         if self.pane.tab != page {
             self.pane.tab = page.into();
             self.pane.query.clear();
+            self.pane.load_error = None;
             self.pane.items = match output(p, args) {
                 Ok(v) => v
                     .lines()
@@ -634,10 +693,18 @@ impl Dashboard {
                     .map(desk::clean)
                     .collect(),
                 Err(e) => {
-                    self.error = e;
+                    self.pane.load_error = Some(e);
                     vec![]
                 }
             };
+        }
+        if let Some(error) = &self.pane.load_error {
+            interface::state_panel(
+                ui,
+                &format!("Could not load {}", page.to_lowercase()),
+                error,
+            );
+            return;
         }
         if self.pane.items.len() > 5 {
             ui.add(
@@ -646,13 +713,44 @@ impl Dashboard {
             );
         }
         if self.pane.items.is_empty() {
-            ui.weak(match page {
-                "Tags" => "No tags yet. Create a tag to mark a release.",
-                "Stashes" => "No saved changes. Stash your work to set it aside.",
-                "Remotes" => "No remotes configured. Add a remote to publish a branch.",
-                "Recovery" => "No recent branch movements.",
-                _ => "No entries found.",
-            });
+            let (title, detail) = match page {
+                "Tags" => (
+                    "No tags yet",
+                    "Choose Create tag below to mark a release or another commit.",
+                ),
+                "Stashes" => (
+                    "No saved changes",
+                    "Use Stash changes below to set your edits aside temporarily.",
+                ),
+                "Remotes" => (
+                    "No remotes configured",
+                    "Choose Add remote below to connect this repository to a server.",
+                ),
+                "Recovery" => (
+                    "No recent branch movements",
+                    "Commits and branch switches will appear here.",
+                ),
+                _ => ("No entries found", "Reload to check this repository again."),
+            };
+            interface::state_panel(ui, title, detail);
+            return;
+        }
+        let query = self.pane.query.to_lowercase();
+        if !self
+            .pane
+            .items
+            .iter()
+            .any(|item| item.to_lowercase().contains(&query))
+        {
+            interface::state_panel(
+                ui,
+                "No matching entries",
+                "Clear the search to see the complete list.",
+            );
+            if ui.button("Clear search").clicked() {
+                self.pane.query.clear();
+            }
+            return;
         }
         let mut picked = None;
         ScrollArea::vertical()
@@ -663,7 +761,7 @@ impl Dashboard {
                     .pane
                     .items
                     .iter()
-                    .filter(|s| s.to_lowercase().contains(&self.pane.query.to_lowercase()))
+                    .filter(|s| s.to_lowercase().contains(&query))
                 {
                     let parts = row.split('\t').collect::<Vec<_>>();
                     let (short, note) = (parts[0], parts.get(1).copied().unwrap_or(""));
@@ -727,7 +825,163 @@ impl Dashboard {
 mod tests {
     use super::*;
     #[test]
-    fn partial_stage_and_push() {
+    fn staged_rows_keep_actions_aligned() {
+        for (width, theme) in [
+            (550., egui::Visuals::light()),
+            (1800., egui::Visuals::dark()),
+        ] {
+            let ctx = egui::Context::default();
+            interface::configure_fonts(&ctx);
+            ctx.set_visuals(theme);
+            let mut app = Dashboard::default();
+            app.desk.paths.push("/sample/project".into());
+            app.desk.files = (0..19)
+                .map(|i| {
+                    (
+                        "M ".into(),
+                        format!("src/very-long-directory-name/file-{i}.rs"),
+                    )
+                })
+                .collect();
+            app.pane.file = app.desk.files[0].1.clone();
+            app.pane.staged = true;
+            app.pane.text = Some(review::Preview::new(
+                "@@ -1 +1 @@\n-old\n+new".into(),
+                false,
+                [review::Source::Absent, review::Source::Absent],
+            ));
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 1550.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.split_changes(ui));
+                },
+            );
+            let positions: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Unstage" => Some(t.pos.x),
+                    _ => None,
+                })
+                .collect();
+            assert!(positions.len() > 10, "{positions:?}");
+            assert!(
+                positions.iter().all(|x| (x - positions[0]).abs() < 1.),
+                "{positions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn more_pages_offer_relevant_actions_without_empty_lists() {
+        let mut app = Dashboard::default();
+        app.desk.paths.push("/sample/project".into());
+        for (page, empty, action) in [
+            ("Stashes", "No saved changes", "Stash changes"),
+            ("Tags", "No tags yet", "Create tag"),
+            ("Remotes", "No remotes configured", "Add remote"),
+            (
+                "Recovery",
+                "No recent branch movements",
+                "More actions & workflows",
+            ),
+        ] {
+            app.desk.page = page.into();
+            app.pane.tab = page.into();
+            for (width, theme) in [
+                (470., egui::Visuals::light()),
+                (1024., egui::Visuals::dark()),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(theme);
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 720.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+                    },
+                );
+                let labels: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        if let egui::Shape::Text(t) = &s.shape {
+                            Some(t.galley.text())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert!(
+                    labels.contains(&empty) && labels.contains(&action),
+                    "{labels:?}"
+                );
+                assert!(!labels.contains(&"All actions"));
+            }
+        }
+    }
+
+    #[test]
+    fn clean_repository_keeps_sync_controls_visible() {
+        for (width, theme) in [
+            (470., egui::Visuals::light()),
+            (1024., egui::Visuals::dark()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(theme);
+            let mut app = Dashboard::default();
+            let path = PathBuf::from("/sample/project");
+            app.desk.paths.push(path.clone());
+            app.desk.page = "Changes".into();
+            app.details.insert(
+                path,
+                Ok(RepoStatus {
+                    branch: "main".into(),
+                    ..Default::default()
+                }),
+            );
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t)
+                        if t.pos.x + t.galley.size().x <= width && t.pos.y < 600. =>
+                    {
+                        Some(t.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for label in ["Pull", "Push", "Reload", "Working tree clean"] {
+                assert!(labels.contains(&label), "{width}: {labels:?}");
+            }
+            assert!(!labels.contains(&"Commit staged"));
+        }
+    }
+
+    #[test]
+    fn partial_stage_push_and_fast_forward_pull() {
         let root = std::env::temp_dir().join(format!("split-view-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         output(&root, &["init", "--bare", "remote.git"]).unwrap();
@@ -761,6 +1015,38 @@ mod tests {
         run(staging(&p, false, Some(file)));
         run(staging(&p, true, None));
         assert_eq!(desk::changes(&p)[0].0, " M");
+        output(&root, &["clone", "remote.git", "writer"]).unwrap();
+        let writer = root.join("writer");
+        let advance = || {
+            output(
+                &writer,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "--no-gpg-sign",
+                    "--allow-empty",
+                    "-m",
+                    "remote",
+                ],
+            )
+            .unwrap();
+            output(&writer, &["push"]).unwrap();
+        };
+        advance();
+        run(pull_command());
+        assert_eq!(
+            output(&p, &["rev-parse", "HEAD"]).unwrap(),
+            output(&writer, &["rev-parse", "HEAD"]).unwrap()
+        );
+        assert_eq!(fs::read_to_string(p.join(file)).unwrap(), "two\n");
+        output(&p, &["commit", "--allow-empty", "-m", "local"]).unwrap();
+        let local = output(&p, &["rev-parse", "HEAD"]).unwrap();
+        advance();
+        assert!(desk::execute_step(&p, &pull_command()).is_err());
+        assert_eq!(output(&p, &["rev-parse", "HEAD"]).unwrap(), local);
         fs::remove_dir_all(root).unwrap()
     }
     #[test]

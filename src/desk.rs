@@ -1,4 +1,6 @@
 use super::*;
+mod overview;
+pub(crate) use overview::Overview;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -35,6 +37,7 @@ pub struct Prefs {
 #[derive(Default)]
 pub struct Desk {
     pub branches: branches::Branches,
+    pub(crate) overview: Option<Overview>,
     pub diff: Option<Diff>,
     pub remote: BTreeMap<String, bool>,
     pub browser: library::Browser,
@@ -200,19 +203,23 @@ pub fn execute_step(p: &Path, args: &[String]) -> Result<String, String> {
     }
 }
 pub fn changes(p: &Path) -> Vec<(String, String)> {
-    let Ok(o) = git(p)
+    read_changes(p).unwrap_or_default()
+}
+fn read_changes(p: &Path) -> Result<Vec<(String, String)>, String> {
+    let o = git(p)
         .args(["status", "--porcelain=v1", "-z", "--no-renames", "-uall"])
         .output()
-    else {
-        return vec![];
-    };
-    o.stdout
+        .map_err(|e| e.to_string())?;
+    if !o.status.success() {
+        return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+    }
+    Ok(o.stdout
         .split(|c| *c == 0)
         .filter_map(|row| {
             let line = std::str::from_utf8(row).ok()?;
             Some((line.get(..2)?.into(), line.get(3..)?.into()))
         })
-        .collect()
+        .collect())
 }
 pub fn load_conflict(p: &Path, file: &str) -> Result<Conflict, String> {
     let path = p.join(file);
@@ -333,7 +340,7 @@ impl Dashboard {
             ("Remote".into(), "origin".into()),
             ("Stash".into(), "stash@{0}".into()),
         ]);
-        if desk.paths.len() == 1 && matches!(page, "Changes" | "Conflicts") {
+        if desk.paths.len() == 1 && page == "Changes" {
             desk.files = changes(&desk.paths[0])
         }
     }
@@ -570,12 +577,8 @@ impl Dashboard {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Settings");
             ui.weak("Preferences save automatically");
-            if ui.button("Hosting accounts").clicked() {
-                self.open_desk(vec![], "Accounts");
-            }
         });
         ui.separator();
-        let height = ui.available_height().max(200.);
         let narrow = ui.available_width() < 620.;
         let title = self.desk.page.clone();
         ui.add_enabled_ui(self.rx.is_none(), |ui| {
@@ -588,33 +591,23 @@ impl Dashboard {
                 let query = this.nav.settings_query.trim().to_lowercase();
                 let mut any = false;
                 for &(key, label, help) in SECTIONS {
-                    let keywords=match key{
-                        "Appearance"=>"dark light theme compact recent tabs categories order sort font size zoom split single pane unified",
-                        "Desktop"=>"hide login launch start minimize icon",
-                        "Automation"=>"remote minutes concurrent focus performance refresh",
-                        "AI"=>"ollama llm assistant inference prompt",
-                        "Updates"=>"key minisign github version",
-                        "Workspace"=>"root discovery repository path folder ignore unignore ignored",
-                        "Backup"=>"json replace",
-                        _=>"automation timer"
-                    };
-                    if !format!("{label} {help} {keywords}").to_lowercase().contains(&query) {
+                    if !matches_setting(key, label, help, &query) {
                         continue;
                     }
                     any = true;
-                    let mut b = egui::Button::new(label)
+                    let mut button = egui::Button::new(label)
                         .frame(false)
-                        .selected(key == this.desk.page);
+                        .selected(this.desk.page == key);
                     if !narrow {
-                        b = b.min_size(egui::vec2(ui.available_width(), 32.));
+                        button = button.min_size(egui::vec2(ui.available_width(), 32.));
                     }
-                    if ui.add(b).on_hover_text(help).clicked() {
+                    if ui.add(button).on_hover_text(help).clicked() {
                         this.desk.page = key.into();
                         this.nav.settings_query.clear();
                     }
                 }
                 if !any {
-                    ui.weak("No matches");
+                    ui.weak("No matching settings");
                 }
                 if !query.is_empty() && ui.small_button("Clear search").clicked() {
                     this.nav.settings_query.clear();
@@ -622,7 +615,9 @@ impl Dashboard {
             };
             if narrow {
                 ui.horizontal_wrapped(|ui| nav(ui, self));
+                ui.separator();
             }
+            let height = ui.available_height().max(200.);
             ui.horizontal_top(|ui| {
                 if !narrow {
                     ui.allocate_ui_with_layout(
@@ -708,7 +703,9 @@ impl Dashboard {
                                                         )
                                                         .changed();
                                                 });
-                                                if ui.button("Clear recent tabs").clicked() {
+                                                if !self.settings.prefs.tabs.is_empty()
+                                                    && ui.button("Clear recent tabs").clicked()
+                                                {
                                                     self.settings.prefs.tabs.clear();
                                                     dirty = true;
                                                 }
@@ -735,11 +732,7 @@ impl Dashboard {
         }
         if ui.button("+ Add folder").clicked() {
             if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                if self.settings.root.is_none() {
-                    self.settings.root = Some(p)
-                } else {
-                    self.settings.prefs.roots.insert(p);
-                }
+                self.settings.add_folders(vec![p], None);
                 dirty = true
             }
         }
@@ -749,6 +742,9 @@ impl Dashboard {
             ui.horizontal(|ui| {
                 if ui.button("Remove").clicked() {
                     keep = false;
+                    for category in &mut self.settings.categories {
+                        category.folders.remove(p);
+                    }
                     dirty = true
                 }
                 ui.monospace(p.display().to_string());
@@ -756,18 +752,16 @@ impl Dashboard {
             keep
         });
         ui.separator();
-        self.ignored_folders(ui);
-        let prefs = &mut self.settings.prefs;
-        ui.separator();
-        ui.strong("Discovery");
-        ui.label("Skip directories named (comma separated)");
-        dirty |= ui.text_edit_singleline(&mut prefs.excluded).changed();
-        dirty |= ui
-            .add(
-                egui::Slider::new(&mut prefs.minutes, 0..=120)
-                    .text("Minutes between status checks · 0 disables"),
-            )
-            .changed();
+        let ignored = self.settings.ignored.len();
+        egui::CollapsingHeader::new(format!("Scan exclusions · {ignored} ignored folders"))
+            .id_salt("scan-exclusions")
+            .show(ui, |ui| {
+                ui.label("Skip directory names (comma separated)");
+                dirty |= ui
+                    .text_edit_singleline(&mut self.settings.prefs.excluded)
+                    .changed();
+                self.ignored_folders(ui);
+            });
         if dirty {
             self.persist()
         }
@@ -834,8 +828,12 @@ impl Dashboard {
         ui.text_edit_singleline(&mut d.name);
         ui.label("Branch (optional)");
         ui.text_edit_singleline(&mut d.branch);
-        ui.checkbox(&mut d.shallow, "Shallow clone");
-        ui.checkbox(&mut d.recursive, "Include submodules");
+        if !d.url.trim().is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut d.shallow, "Shallow clone");
+                ui.checkbox(&mut d.recursive, "Include submodules");
+            });
+        }
         if ui.button("Preview").clicked() {
             let Some(root) = root else {
                 self.error = "Choose a destination folder".into();
@@ -966,113 +964,122 @@ impl Dashboard {
     fn files_ui(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.desk;
         let p = &d.paths[0];
+        let operation = d.overview.as_ref().and_then(|v| v.operation);
+        let unresolved: Vec<_> = d
+            .files
+            .iter()
+            .filter(|(code, _)| changes::conflicted(code))
+            .collect();
+        if let Some(op) = operation {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(format!("In progress · {op}"));
+                if matches!(op, "merge" | "rebase" | "cherry-pick") {
+                    for verb in ["Continue", "Abort"] {
+                        if verb == "Continue" && !unresolved.is_empty() {
+                            continue;
+                        }
+                        if ui.button(format!("{verb} {op}…")).clicked() {
+                            d.action = format!("git {op} --{}", verb.to_lowercase());
+                            self.pane.extra = true;
+                        }
+                    }
+                }
+            });
+        }
+        if unresolved.is_empty() {
+            if let Some(op) = operation {
+                let detail = if matches!(op, "revert" | "mail patch") {
+                    "Check git status before continuing in your terminal."
+                } else {
+                    "Review staged changes in Changes before continuing the operation above."
+                };
+                interface::state_panel(ui, "No unresolved files", detail);
+            } else {
+                interface::state_panel(ui, "No conflicts",
+                    "Git reports no unresolved files. Review local edits in Changes or compare commits in Sync.");
+            }
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Unresolved files");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.nav.file_filter)
-                    .hint_text("Filter files")
-                    .desired_width(140.),
-            );
-            if ui.small_button("Reload").clicked() {
-                d.files = changes(p)
+            ui.strong(format!("Unresolved files · {}", unresolved.len()));
+            if unresolved.len() > 1 || !self.nav.file_filter.is_empty() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.nav.file_filter)
+                        .hint_text("Filter files")
+                        .desired_width(160.),
+                );
+                if !self.nav.file_filter.is_empty() && ui.small_button("Clear filter").clicked() {
+                    self.nav.file_filter.clear();
+                }
             }
         });
         let query = self.nav.file_filter.to_lowercase();
         let mut any = false;
-        for (code, file) in &d.files {
-            if !changes::conflicted(code) {
-                continue;
-            }
-            any = true;
-            if !file.to_lowercase().contains(&query) {
-                continue;
-            }
-            ui.push_id(file, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(ui.visuals().warn_fg_color, code);
-                    ui.monospace(file);
-                    if ui.button("Resolve").clicked() {
-                        match load_conflict(p, file) {
-                            Ok(c) => d.conflict = Some(c),
-                            Err(e) => self.error = e,
-                        }
+        egui::ScrollArea::vertical()
+            .id_salt("files")
+            .max_height(320.)
+            .show(ui, |ui| {
+                for (code, file) in unresolved {
+                    if !file.to_lowercase().contains(&query) {
+                        continue;
                     }
-                    ui.menu_button("More", |ui| {
-                        for (label, cmd) in [
-                            ("Compare", "git diff -- {File}"),
-                            ("Stage resolution", "git add -- {File}"),
-                            ("Accept deletion", "git rm -- {File}"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                d.values.insert("File".into(), file.clone());
-                                d.action = cmd.into();
-                                ui.close_menu();
+                    any = true;
+                    ui.push_id(file, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let kind = match code.as_str() {
+                                "UU" => "Both modified",
+                                "AA" => "Both added",
+                                "DD" => "Both deleted",
+                                "AU" => "Added by us",
+                                "UA" => "Added by them",
+                                "DU" => "Deleted by us",
+                                "UD" => "Deleted by them",
+                                _ => code,
+                            };
+                            ui.colored_label(ui.visuals().warn_fg_color, kind)
+                                .on_hover_text(code);
+                            ui.monospace(file);
+                            if ui.button("Resolve").clicked() {
+                                match load_conflict(p, file) {
+                                    Ok(c) => d.conflict = Some(c),
+                                    Err(e) => self.error = e,
+                                }
                             }
-                        }
+                            ui.menu_button("More", |ui| {
+                                for (label, cmd) in [
+                                    ("Compare", "git diff -- {File}"),
+                                    ("Stage resolution", "git add -- {File}"),
+                                    ("Accept deletion", "git rm -- {File}"),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        d.values.insert("File".into(), file.clone());
+                                        d.action = cmd.into();
+                                        self.pane.extra = true;
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        })
                     });
-                })
+                }
             });
-        }
         if !any {
-            ui.weak(
-                "No unresolved files. Continue any pending merge, rebase or cherry-pick below.",
+            interface::state_panel(
+                ui,
+                "No matching files",
+                "Clear the filter to show all unresolved files.",
             );
         }
     }
-    fn sync_summary(&mut self, ui: &mut egui::Ui) {
-        let p = self.desk.paths[0].clone();
-        if self.pane.tab != "Sync" {
-            self.pane.tab = "Sync".into();
-            self.pane.items.clear();
-            let info = inspect(&p, false);
-            if let Ok(s) = &info {
-                for (range, count) in [
-                    ("HEAD..@{u}", s.counts.unwrap_or_default().1),
-                    ("@{u}..HEAD", s.counts.unwrap_or_default().0),
-                ] {
-                    self.pane.items.push(if count == 0 {
-                        String::new()
-                    } else {
-                        output(&p, &["log", "--oneline", "-8", range, "--"]).unwrap_or_else(|e| e)
-                    });
-                }
-            }
-            self.details.insert(p.clone(), info);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Tracking status");
-            ui.weak("Local tracking data");
-            if ui.small_button("Reload").clicked() {
-                self.pane.tab.clear();
-            }
-        });
-        if let Some(Ok(s)) = self.details.get(&p) {
-            let Some((ahead, behind)) = s.counts else {
-                ui.weak("No upstream branch. Publish the current branch or set its upstream in Branches.");
-                return;
-            };
-            ui.columns(2, |cols| {
-                for (i, (name, count)) in [("Incoming", behind), ("Outgoing", ahead)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    egui::Frame::group(cols[i].style())
-                        .fill(cols[i].visuals().faint_bg_color)
-                        .show(&mut cols[i], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.strong(format!("{name} · {count}"));
-                            if count == 0 {
-                                ui.weak("Up to date");
-                            } else if let Some(log) = self.pane.items.get(i) {
-                                for line in log.lines() {
-                                    ui.add(egui::Label::new(line).truncate())
-                                        .on_hover_text(line);
-                                }
-                            }
-                        });
-                }
-            });
-        }
+    pub(crate) fn show_conflict_tab(&self) -> bool {
+        self.desk.page == "Conflicts"
+            || self.desk.paths.iter().any(|p| self.has_conflicts(p))
+            || (self.desk.paths.len() == 1
+                && self
+                    .desk
+                    .files
+                    .iter()
+                    .any(|(code, _)| changes::conflicted(code)))
     }
     fn actions(&mut self, ui: &mut egui::Ui) {
         if self.desk.paths.len() == 1 {
@@ -1081,30 +1088,14 @@ impl Dashboard {
                 ui.heading(p.file_name().unwrap_or_default().to_string_lossy())
                     .on_hover_text(p.display().to_string());
                 self.branch_picker(ui, &p);
+                if self.desk.page == "Changes" {
+                    self.sync_buttons(ui, &p);
+                }
                 ui.menu_button("Repository", |ui| {
                     ui.menu_button("Categories…", |ui| {
                         self.category_menu(ui, std::slice::from_ref(&p))
                     });
-                    for label in [
-                        "Show folder",
-                        "Open terminal",
-                        "Open in VS Code",
-                        "Copy path",
-                    ] {
-                        if ui.button(label).clicked() {
-                            match label {
-                                "Show folder" => folder(&p, false),
-                                "Open terminal" => folder(&p, true),
-                                "Open in VS Code" => {
-                                    if let Err(e) = Command::new("code").arg(&p).spawn() {
-                                        self.error = e.to_string()
-                                    }
-                                }
-                                _ => ui.ctx().copy_text(p.display().to_string()),
-                            }
-                            ui.close_menu()
-                        }
-                    }
+                    self.location_menu(ui, &p);
                     ui.collapsing("Repository notes", |ui| {
                         if ui
                             .text_edit_multiline(
@@ -1116,7 +1107,9 @@ impl Dashboard {
                         }
                     });
                 });
-                show_status(ui, self.details.get(&p));
+                if self.desk.page != "Sync" {
+                    show_status(ui, self.details.get(&p));
+                }
             });
             if !self.desk.pending.is_empty() {
                 return;
@@ -1126,15 +1119,12 @@ impl Dashboard {
         }
         let mut page = self.desk.page.clone();
         ui.horizontal_wrapped(|ui| {
-            for item in [
-                "Changes",
-                "History",
-                "Branches",
-                "Sync",
-                "Conflicts",
-                "Stashes",
-            ] {
-                if ui.selectable_label(page == item, item).clicked() {
+            let conflicts = self.show_conflict_tab();
+            for item in ["Changes", "History", "Branches", "Sync", "Conflicts"] {
+                if item == "Conflicts" && !conflicts {
+                    continue;
+                }
+                if interface::tab(ui, page == item, item).clicked() {
                     page = item.into()
                 }
             }
@@ -1150,23 +1140,54 @@ impl Dashboard {
                         "Releases",
                     ][..],
                 ),
-                ("More", &["Tags", "Remotes", "Advanced", "Recovery"][..]),
+                (
+                    "More",
+                    &[
+                        "Stashes",
+                        "Conflicts",
+                        "Tags",
+                        "Remotes",
+                        "Advanced",
+                        "Recovery",
+                    ][..],
+                ),
             ] {
+                if name == "Hosting" && self.settings.prefs.providers.current().is_some() {
+                    if self.desk.paths.len() == 1
+                        && interface::tab(ui, page == "Reviews", "Hosting").clicked()
+                    {
+                        page = "Reviews".into();
+                    }
+                    continue;
+                }
+                let active = page != "Conflicts" && items.contains(&page.as_str());
+                let label = RichText::new(format!("{name}  ▼")).strong();
                 ui.menu_button(
-                    if items.contains(&page.as_str()) {
-                        page.clone()
+                    if active {
+                        label.color(interface::accent(ui))
                     } else {
-                        name.into()
+                        label
                     },
                     |ui| {
                         for item in items {
-                            if name == "Hosting"
-                                && self.settings.prefs.providers.current().is_some()
-                                && *item != "Reviews"
-                            {
+                            if *item == "Conflicts" && conflicts {
                                 continue;
                             }
-                            if ui.button(*item).clicked() {
+                            if *item == "Reviews" && self.desk.paths.len() != 1 {
+                                continue;
+                            }
+                            if *item == "Advanced"
+                                || (*item == "Pull requests" && self.desk.paths.len() == 1)
+                            {
+                                ui.separator();
+                            }
+                            let title = match *item {
+                                "GitHub" => "GitHub tools",
+                                "Actions" => "Workflow runs",
+                                "Advanced" => "Worktrees & tools",
+                                _ => *item,
+                            };
+                            if ui.selectable_label(page == *item, title).clicked() {
                                 page = (*item).into();
                                 ui.close_menu()
                             }
@@ -1185,40 +1206,29 @@ impl Dashboard {
             self.desk.action.clear();
             self.desk.search.clear();
             self.extra.source.clear();
-            if self.desk.paths.len() == 1
-                && matches!(self.desk.page.as_str(), "Changes" | "Conflicts")
-            {
+            if self.desk.paths.len() == 1 && self.desk.page == "Changes" {
                 self.desk.files = changes(&self.desk.paths[0])
             }
         }
         ui.separator();
         if self.desk.paths.len() == 1 {
             if self.desk.page == "Reviews" {
+                ui.heading("Reviews");
                 self.provider_reviews(ui, true);
                 return;
             }
             if self.desk.page == "Changes" {
                 self.split_changes(ui);
-                if self.nav.focus_actions {
-                    self.pane.extra = true
-                }
-                ui.toggle_value(&mut self.pane.extra, "More Git actions & workflows");
-                if !self.pane.extra {
-                    return;
-                }
             } else if self.desk.page == "Branches" {
                 self.branch_view(ui);
-            } else if self.desk.page == "Sync" {
-                self.sync_summary(ui);
+            } else if matches!(self.desk.page.as_str(), "Sync" | "Conflicts") {
+                self.overview_ui(ui);
             } else {
                 self.browse_tab(ui)
             }
         }
-        if self.desk.paths.len() == 1 && self.desk.page == "Conflicts" {
-            egui::ScrollArea::vertical()
-                .id_salt("files")
-                .max_height(160.)
-                .show(ui, |ui| self.files_ui(ui));
+        if self.desk.page == "GitHub" {
+            interface::state_panel(ui,"GitHub tools","Open the repository on GitHub or expand More actions to publish, fork or browse organizations. Manage GitHub CLI sign-in under Hosting → Accounts.");
         }
         if !self.desk.paths.is_empty()
             && matches!(
@@ -1230,7 +1240,23 @@ impl Dashboard {
         }
         if self.desk.paths.len() == 1 && self.desk.page == "History" {
             self.graph(ui);
-            self.rebase_panel(ui)
+        }
+        if self.desk.paths.len() == 1
+            && matches!(
+                self.desk.page.as_str(),
+                "Changes" | "Branches" | "History" | "Sync" | "Conflicts"
+            )
+        {
+            if self.nav.focus_actions {
+                self.pane.extra = true;
+            }
+            ui.toggle_value(&mut self.pane.extra, "More Git actions & workflows");
+            if !self.pane.extra {
+                return;
+            }
+            if self.desk.page == "History" {
+                self.rebase_panel(ui);
+            }
         }
         let d = &mut self.desk;
         ui.separator();
@@ -1257,107 +1283,151 @@ impl Dashboard {
             "Remotes" => &["Add remote"],
             "Tags" => &["Create tag"],
             "Pull requests" => &["Create PR"],
-            "Conflicts" => &["Continue merge", "Abort merge"],
+            "Conflicts" if d.paths.len() > 1 => &["Continue merge", "Abort merge"],
             "Advanced" => &["Add worktree", "Submodules"],
             "GitHub" => &["Open on GitHub"],
-            "Issues" => &["Create issue"],
+            "Issues" => &["New issue"],
+            "Actions" => &["Workflows"],
+            "Releases" => &["Draft release"],
             _ => &[],
         };
-        ui.horizontal_wrapped(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut d.search)
-                    .hint_text("Find an action · Ctrl / Cmd K")
-                    .desired_width(205.),
-            );
+        let compact = matches!(
+            d.page.as_str(),
+            "GitHub"
+                | "Pull requests"
+                | "Issues"
+                | "Actions"
+                | "Releases"
+                | "Tags"
+                | "Stashes"
+                | "Remotes"
+                | "Advanced"
+                | "Recovery"
+        );
+        if compact {
             if self.nav.focus_actions {
-                field.scroll_to_me(Some(egui::Align::Center));
-                field.request_focus();
-                self.nav.focus_actions = false;
+                self.pane.extra = true;
             }
-            if filter.is_empty() {
-                actions.retain(|(_, label, cmd)| {
-                    if !primary.contains(label) {
-                        return true;
-                    }
-                    if ui
-                        .selectable_label(d.action == *cmd, *label)
-                        .on_hover_text(*cmd)
-                        .clicked()
+            ui.horizontal_wrapped(|ui| {
+                for (page, label, cmd) in MENU.lines().map(entry) {
+                    if primary.contains(&label)
+                        && (page == d.page || d.page == "Stashes")
+                        && ui.button(label).on_hover_text(cmd).clicked()
                     {
-                        d.action = cmd.to_string();
+                        d.action = cmd.to_owned();
+                        d.search.clear();
                     }
-                    false
-                });
-                if !actions.is_empty() {
-                    ui.menu_button("All actions", |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(280.)
-                            .show(ui, |ui| {
-                                for (_, label, cmd) in &actions {
-                                    if ui
-                                        .selectable_label(d.action == *cmd, *label)
-                                        .on_hover_text(*cmd)
-                                        .clicked()
-                                    {
-                                        d.action = cmd.to_string();
-                                        ui.close_menu()
-                                    }
-                                }
-                            });
-                    });
                 }
-            } else if ui.small_button("Clear").clicked() {
-                d.search.clear();
+                ui.toggle_value(&mut self.pane.extra, "More actions & workflows");
+            });
+            if !self.pane.extra && d.action.is_empty() {
+                return;
             }
-        });
-        if !filter.is_empty() {
-            if actions.is_empty() {
-                ui.weak("No matching actions");
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("commands")
-                .max_height(145.)
-                .show(ui, |ui| {
-                    for (page, label, cmd) in actions {
+        }
+        if !compact || self.pane.extra {
+            ui.horizontal_wrapped(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut d.search)
+                        .hint_text("Find an action · Ctrl / Cmd K")
+                        .desired_width(205.),
+                );
+                if self.nav.focus_actions {
+                    field.scroll_to_me(Some(egui::Align::Center));
+                    field.request_focus();
+                    self.nav.focus_actions = false;
+                }
+                if filter.is_empty() {
+                    actions.retain(|(_, label, cmd)| {
+                        if !primary.contains(label) {
+                            return true;
+                        }
+                        if compact {
+                            return false;
+                        }
                         if ui
-                            .selectable_label(d.action == cmd, format!("{page}  /  {label}"))
-                            .on_hover_text(cmd)
+                            .selectable_label(d.action == *cmd, *label)
+                            .on_hover_text(*cmd)
                             .clicked()
                         {
-                            d.action = cmd.into();
-                            d.search.clear();
+                            d.action = cmd.to_string();
                         }
+                        false
+                    });
+                    if !actions.is_empty() {
+                        ui.menu_button("All actions", |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(280.)
+                                .show(ui, |ui| {
+                                    for (_, label, cmd) in &actions {
+                                        if ui
+                                            .selectable_label(d.action == *cmd, *label)
+                                            .on_hover_text(*cmd)
+                                            .clicked()
+                                        {
+                                            d.action = cmd.to_string();
+                                            ui.close_menu()
+                                        }
+                                    }
+                                });
+                        });
                     }
-                });
-        }
-        ui.collapsing("Saved workflows", |ui| {
-            for (name, steps) in &self.settings.prefs.recipes {
-                if ui.button(name).clicked() {
-                    d.action = steps.join(" ; ")
+                } else if ui.small_button("Clear").clicked() {
+                    d.search.clear();
                 }
+            });
+            if !filter.is_empty() {
+                if actions.is_empty() {
+                    ui.weak("No matching actions");
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("commands")
+                    .max_height(145.)
+                    .show(ui, |ui| {
+                        for (page, label, cmd) in actions {
+                            if ui
+                                .selectable_label(d.action == cmd, format!("{page}  /  {label}"))
+                                .on_hover_text(cmd)
+                                .clicked()
+                            {
+                                d.action = cmd.into();
+                                d.search.clear();
+                            }
+                        }
+                    });
             }
-            if !d.action.is_empty() && ui.button("Append selected action").clicked() {
-                d.workflow.push(d.action.clone())
-            }
-            for step in &d.workflow {
-                ui.monospace(step);
-            }
-            ui.text_edit_singleline(&mut d.recipe);
-            if !d.workflow.is_empty()
-                && !d.recipe.is_empty()
-                && ui.button("Save workflow").clicked()
-            {
-                self.settings
-                    .prefs
-                    .recipes
-                    .insert(d.recipe.clone(), std::mem::take(&mut d.workflow));
-                let _ = save(&self.settings);
-            }
-            if ui.button("Clear draft").clicked() {
-                d.workflow.clear()
-            }
-        });
+        }
+        if !d.action.is_empty() || !d.workflow.is_empty() || !self.settings.prefs.recipes.is_empty()
+        {
+            ui.collapsing("Saved workflows", |ui| {
+                for (name, steps) in &self.settings.prefs.recipes {
+                    if ui.button(name).clicked() {
+                        d.action = steps.join(" ; ")
+                    }
+                }
+                if !d.action.is_empty() && ui.button("Append selected action").clicked() {
+                    d.workflow.push(d.action.clone())
+                }
+                for step in &d.workflow {
+                    ui.monospace(step);
+                }
+                if d.workflow.is_empty() {
+                    return;
+                }
+                ui.add(egui::TextEdit::singleline(&mut d.recipe).hint_text("Workflow name"));
+                if !d.recipe.trim().is_empty() && ui.button("Save workflow").clicked() {
+                    self.settings
+                        .prefs
+                        .recipes
+                        .insert(d.recipe.clone(), std::mem::take(&mut d.workflow));
+                    let _ = save(&self.settings);
+                }
+                if ui.button("Clear draft").clicked() {
+                    d.workflow.clear()
+                }
+            });
+        }
         if d.page == "Sync"
+            && d.paths.len() != 1
             && ui
                 .button("Review sync · clean repositories only")
                 .on_hover_text(
@@ -1587,6 +1657,10 @@ impl Dashboard {
                         "GitHub browser" => self.hub(ui),
                         "Accounts" => self.provider_accounts(ui),
                         "Activity" => {
+                            if self.settings.prefs.log.is_empty() {
+                                interface::state_panel(ui, "No recent operations", "Completed repository operations will appear here with their results.");
+                                return;
+                            }
                             ui.heading("Recent operations");
                             if ui.button("Export log").clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -1604,9 +1678,13 @@ impl Dashboard {
                                 egui::TextEdit::singleline(&mut self.desk.search)
                                     .hint_text("Filter by repository or result"),
                             );
-                            for l in self.settings.prefs.log.iter().rev().filter(|s| {
-                                s.to_lowercase().contains(&self.desk.search.to_lowercase())
-                            }) {
+                            let query=self.desk.search.trim().to_lowercase();
+                            let mut matches=self.settings.prefs.log.iter().rev().filter(|s|s.to_lowercase().contains(&query)).peekable();
+                            if matches.peek().is_none() {
+                                ui.label("No matching operations");
+                                if ui.button("Clear filter").clicked() {self.desk.search.clear();}
+                            }
+                            for l in matches {
                                 ui.horizontal_wrapped(|ui| {
                                     let (state, rest) = l.split_once("  ").unwrap_or(("", l));
                                     ui.colored_label(
@@ -2045,6 +2123,29 @@ mod tests {
 }
 
 #[test]
+fn conflict_tab_follows_repository_and_current_page() {
+    let mut app = Dashboard::default();
+    let path = PathBuf::from("sample");
+    app.desk.paths.push(path.clone());
+    app.desk.page = "Changes".into();
+    assert!(!app.show_conflict_tab());
+    app.desk.files.push(("UU".into(), "file".into()));
+    assert!(app.show_conflict_tab());
+    app.desk.files.clear();
+    app.details.insert(
+        path,
+        Ok(RepoStatus {
+            conflicts: true,
+            ..Default::default()
+        }),
+    );
+    assert!(app.show_conflict_tab());
+    app.details.clear();
+    app.desk.page = "Conflicts".into();
+    assert!(app.show_conflict_tab());
+}
+
+#[test]
 fn render_views() {
     let ctx = egui::Context::default();
     let mut app = Dashboard::default();
@@ -2096,11 +2197,26 @@ impl Desk {
     }
 }
 
+fn matches_setting(key: &str, label: &str, help: &str, query: &str) -> bool {
+    let keywords=match key {
+        "Appearance"=>"dark light theme compact recent tabs categories order sort font size zoom split single pane unified sidebar",
+        "Desktop"=>"hide login launch start minimize icon",
+        "Automation"=>"remote minutes interval concurrent focus performance refresh polling scheduled pull status checks workers",
+        "AI"=>"advanced ollama llm assistant inference prompt",
+        "Updates"=>"advanced key minisign github version",
+        "Workspace"=>"root discovery repository path folder scan exclusions ignore unignore ignored",
+        "Backup"=>"advanced json replace restore backup",
+        _=>"automation timer schedules"
+    };
+    let text = format!("{label} {help} {keywords}").to_lowercase();
+    query.split_whitespace().all(|word| text.contains(word))
+}
+
 const SECTIONS: &[(&str, &str, &str)] = &[
     (
         "Workspace",
         "Folders & scanning",
-        "Choose repository folders, exclude directories and set the refresh interval.",
+        "Choose where to look for repositories and which directories to skip.",
     ),
     (
         "Appearance",
@@ -2115,7 +2231,7 @@ const SECTIONS: &[(&str, &str, &str)] = &[
     (
         "Automation",
         "Sync & notifications",
-        "Control parallel workers, background fetch, automatic pulls and alerts.",
+        "Set the status check interval, background fetch, scheduled pulls and alerts.",
     ),
     (
         "Schedules",
@@ -2144,6 +2260,11 @@ fn settings_sections_render_at_multiple_widths() {
     let ctx = egui::Context::default();
     let mut app = Dashboard::default();
     for width in [550., 1160.] {
+        ctx.set_visuals(if width == 550. {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
         for (key, _, _) in SECTIONS {
             app.open_desk(vec![], key);
             let input = egui::RawInput {
@@ -2157,6 +2278,54 @@ fn settings_sections_render_at_multiple_widths() {
                 egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
             });
             assert!(!frame.shapes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn settings_pages_are_separate_and_searchable() {
+    let mut app = Dashboard::default();
+    app.desk.page = "Workspace".into();
+    for (width, theme) in [
+        (470., egui::Visuals::light()),
+        (1024., egui::Visuals::dark()),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(theme);
+        for (query, expected) in [
+            ("", "AI & tools"),
+            ("backup", "Import & export"),
+            ("minisign", "Updates"),
+            ("ollama", "AI & tools"),
+            ("status interval", "Sync & notifications"),
+            ("unknownxyz", "No matching settings"),
+        ] {
+            app.nav.settings_query = query.into();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+            });
+            let labels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = &s.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert!(labels.contains(&expected), "{query} {width} {labels:?}");
+            if query.is_empty() {
+                assert!(labels.contains(&"Updates") && labels.contains(&"Import & export"));
+            }
         }
     }
 }
