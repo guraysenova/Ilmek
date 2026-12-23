@@ -15,6 +15,8 @@ Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built w
 
 [Download the latest release](https://github.com/guraysenova/Ilmek/releases/latest) · [Changelog](CHANGELOG.md) · [Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
 
+![Ilmek workspace with the shared toolbar, three sidebar categories and three of ten sample repositories checked for a batch action](docs/images/workspace.png)
+
 ## New in v0.1.4
 
 - **Scan one category.** Each category has its own folders and ignored paths. For example, Games and Tools can share a folder while only Games skips its archive. Workspace exclusions still apply everywhere.
@@ -23,9 +25,14 @@ Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built w
 - **Make Ilmek your own.** Open **Menu → Settings → Appearance** to choose Dark, Light, Midnight, Forest, Plum or Sand. Customize six colors, preview the result and share themes as JSON. Try [Harbor](docs/themes/harbor.json) or import a compatible VS Code color theme.
 - **Reuse your GitHub CLI login.** For HTTPS operations on github.com, Ilmek can use your signed-in CLI account when existing Git credential helpers return no credentials. [Custom installations are supported](docs/providers.md).
 
-See the [full changelog](CHANGELOG.md) for upgrade notes and earlier releases. The workspace screenshot below shows the previous toolbar with sample repositories.
+<details>
+<summary>See all six built-in themes in Appearance</summary>
 
-![Ilmek showing nine repositories with branch, changed files, ahead and behind counts and three checked projects](docs/images/workspace.png)
+![Appearance settings with Plum selected, six palette previews and controls to customize, import or export a theme](docs/images/appearance.png)
+
+</details>
+
+See the [full changelog](CHANGELOG.md) for upgrade notes and earlier releases. All screenshots use sample data.
 
 ## Where Ilmek helps
 
@@ -49,7 +56,7 @@ In **Changes**, compare the working tree with the index or the index with the la
 
 ![Changes showing two staged files, three working-tree changes and selectable lines in a split diff](docs/images/changes.png)
 
-In **Sync**, choose **Fetch** to refresh the comparison. Here, three commits on `origin/main` are ready to pull and there is nothing to push.
+In **Sync**, choose **Fetch** to refresh the comparison. Here, four commits on `origin/main` are ready to pull and there is nothing to push.
 
 ![Sync comparing origin/main with main and offering a reviewed fast-forward pull](docs/images/sync.png)
 
@@ -100,7 +107,7 @@ Connect multiple accounts in **Hosting → Accounts**. Browse GitHub, GitHub Ent
 <details>
 <summary>See the repository browser</summary>
 
-![Selecting a GitLab group, filtering cloned projects and opening reviews in Ilmek](docs/images/providers.png)
+![The northstar GitLab group with nine local repositories and two more selected for cloning](docs/images/providers.png)
 
 </details>
 
