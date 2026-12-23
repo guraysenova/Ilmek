@@ -13,6 +13,8 @@ mod repositories;
 mod review;
 mod startup;
 mod studio;
+mod themes;
+mod toolbar;
 mod tools;
 mod tray;
 use eframe::egui::{self, Color32, RichText};
@@ -36,16 +38,21 @@ struct Category {
     folders: BTreeSet<PathBuf>,
     #[serde(default)]
     excluded_members: BTreeSet<PathBuf>,
+    #[serde(default)]
+    ignored: BTreeSet<PathBuf>,
     name: String,
     members: BTreeSet<PathBuf>,
     defaults: Defaults,
 }
 impl Category {
     fn count(&self, repos: &[PathBuf]) -> usize {
-        repos.iter().filter(|p| self.members.contains(*p)).count()
+        repos.iter().filter(|p| self.includes(p)).count()
+    }
+    fn includes(&self, path: &Path) -> bool {
+        self.members.contains(path) && !repositories::ignored(path, &self.ignored)
     }
     fn covers(&self, path: &Path) -> bool {
-        self.folders.iter().any(|folder| path.starts_with(folder))
+        repositories::ignored(path, &self.folders)
     }
     fn set_member(&mut self, path: &Path, include: bool) {
         if include {
@@ -72,20 +79,24 @@ struct Settings {
 }
 impl Settings {
     fn add_folders(&mut self, paths: Vec<PathBuf>, category: Option<usize>) {
+        if let Some(i) = category {
+            self.categories[i].folders.extend(paths);
+            return;
+        }
         for path in paths {
             let root = self.root.get_or_insert_with(|| path.clone());
             if *root != path {
                 self.prefs.roots.insert(path.clone());
-            }
-            if let Some(i) = category {
-                self.categories[i].folders.insert(path);
             }
         }
     }
 
     fn include_discovered(&mut self, path: &Path) {
         for category in &mut self.categories {
-            if category.covers(path) && !category.excluded_members.contains(path) {
+            if category.covers(path)
+                && !repositories::ignored(path, &category.ignored)
+                && !category.excluded_members.contains(path)
+            {
                 category.members.insert(path.to_owned());
             }
         }
@@ -199,12 +210,12 @@ fn run(p: &Path, push: bool) -> (bool, String) {
         return (false, "Repository unavailable. Refresh the list.".into());
     }
     let mut cmd = git(p);
+    askpass::configure_git(&mut cmd);
     if push {
         cmd.arg("push");
     } else {
         cmd.args(PULL_ARGS);
     }
-    askpass::configure(&mut cmd);
     let result = cmd.output();
     if let Ok(o) = &result {
         askpass::observe(&o.stderr)
@@ -226,7 +237,7 @@ fn run(p: &Path, push: bool) -> (bool, String) {
 fn output(p: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = git(p);
     if args.first() == Some(&"fetch") {
-        askpass::configure(&mut cmd);
+        askpass::configure_git(&mut cmd);
     }
     let o = cmd.args(args).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
@@ -427,12 +438,14 @@ struct Dashboard {
     completion: Option<(String, usize)>,
     pane: changes::Pane,
     nav: interface::Navigation,
+    theme_editor: themes::Editor,
     studio: studio::State,
     desk: desk::Desk,
     settings: Settings,
     repos: Vec<PathBuf>,
     unavailable: BTreeMap<PathBuf, String>,
     checking_workspace: bool,
+    scanning_category: Option<usize>,
     details: BTreeMap<PathBuf, Result<RepoStatus, String>>,
     results: BTreeMap<PathBuf, (bool, String)>,
     rx: Option<Receiver<Event>>,
@@ -447,6 +460,10 @@ struct Dashboard {
 }
 impl Dashboard {
     fn persist(&mut self) {
+        // Dashboard tests exercise the real event loop with synthetic workspaces.
+        if cfg!(test) {
+            return;
+        }
         self.error = save(&self.settings)
             .err()
             .map(|e| format!("Could not save selections · {e}"))
@@ -456,16 +473,57 @@ impl Dashboard {
         self.check_workspace(true, fetch, BTreeSet::new())
     }
     fn check_workspace(&mut self, rescan: bool, fetch: bool, pulls: BTreeSet<PathBuf>) {
-        askpass::reset();
-        let Some(root) = self.settings.root.clone() else {
+        self.check_scope(rescan, fetch, pulls, None);
+    }
+    fn scan_view(&mut self, fetch: bool) {
+        self.check_scope(true, fetch, BTreeSet::new(), self.category);
+    }
+    fn check_scope(
+        &mut self,
+        rescan: bool,
+        fetch: bool,
+        pulls: BTreeSet<PathBuf>,
+        scope: Option<usize>,
+    ) {
+        if self.rx.is_some() {
             return;
+        }
+        askpass::reset();
+        let mut roots = BTreeSet::new();
+        let mut ignored = self.settings.ignored.clone();
+        let saved = if let Some(i) = scope {
+            let c = &self.settings.categories[i];
+            if rescan && c.folders.is_empty() {
+                self.status = "Add a category folder to scan".into();
+                return;
+            }
+            if rescan {
+                roots.clone_from(&c.folders);
+            }
+            ignored.extend(c.ignored.iter().cloned());
+            ignored.extend(c.excluded_members.iter().cloned());
+            self.repos
+                .iter()
+                .chain(self.unavailable.keys())
+                .filter(|p| {
+                    c.includes(p) && (!rescan || c.covers(p)) && !repositories::ignored(p, &ignored)
+                })
+                .cloned()
+                .collect()
+        } else {
+            if rescan {
+                roots.extend(self.settings.prefs.roots.iter().cloned());
+                roots.extend(self.settings.root.clone());
+            }
+            let saved = self.settings.saved_paths();
+            self.repos = saved.iter().cloned().collect();
+            self.unavailable.clear();
+            self.details.clear();
+            self.results.clear();
+            saved
         };
+        self.scanning_category = scope;
         self.checking_workspace = true;
-        let saved = self.settings.saved_paths();
-        self.repos = saved.iter().cloned().collect();
-        self.unavailable.clear();
-        self.details.clear();
-        self.results.clear();
         self.status = if rescan {
             "Scanning folders…"
         } else if fetch {
@@ -477,14 +535,8 @@ impl Dashboard {
         self.extra.source.clear();
         self.extra.timer = Some(std::time::Instant::now());
         let workers = self.workers();
-        let mut roots = BTreeSet::new();
-        if rescan {
-            roots.extend(self.settings.prefs.roots.iter().cloned());
-            roots.insert(root);
-        }
         let background = self.tray_background;
         let exclude = self.settings.prefs.excluded.clone();
-        let ignored = self.settings.ignored.clone();
         let (tx, rx) = channel();
         self.rx = Some(rx);
         thread::spawn(move || {
@@ -693,6 +745,11 @@ impl Dashboard {
                     Err(e) => self.extra.graph_error = Some(e),
                 },
                 Ok(Event::Status(p, s)) => {
+                    if self.scanning_category.is_some() && self.unavailable.remove(&p).is_some() {
+                        if let Err(index) = self.repos.binary_search(&p) {
+                            self.repos.insert(index, p.clone());
+                        }
+                    }
                     if !self.tray_background
                         && self.settings.prefs.notify
                         && s.as_ref().map_or(true, |i| {
@@ -787,7 +844,13 @@ impl Dashboard {
                 }
                 Ok(Event::Scanning(count, path)) => {
                     if let Some(path) = path {
-                        self.settings.include_discovered(&path);
+                        if let Some(i) = self.scanning_category {
+                            self.settings.categories[i].members.insert(path.clone());
+                            self.unavailable.remove(&path);
+                            self.results.remove(&path);
+                        } else {
+                            self.settings.include_discovered(&path);
+                        }
                         if let Err(index) = self.repos.binary_search(&path) {
                             self.repos.insert(index, path);
                         }
@@ -808,7 +871,9 @@ impl Dashboard {
                         .get_or_insert_with(BTreeSet::new)
                         .extend(list.iter().cloned());
                     self.persist();
-                    self.repos = list;
+                    if self.scanning_category.is_none() {
+                        self.repos = list;
+                    }
                     self.status = if n == 0 {
                         "Repositories found".into()
                     } else {
@@ -871,17 +936,24 @@ impl Dashboard {
                 }
                 Err(_) => {
                     self.rx = None;
+                    let category_scan = self.scanning_category.is_some();
                     if self.checking_workspace {
                         self.checking_workspace = false;
-                        self.status = format!(
-                            "{} available · {} unavailable",
-                            self.repos.len(),
-                            self.unavailable.len()
-                        );
+                        if let Some(i) = self.scanning_category.take() {
+                            let c = &self.settings.categories[i];
+                            self.status =
+                                format!("{} · {} available", c.name, c.count(&self.repos));
+                        } else {
+                            self.status = format!(
+                                "{} available · {} unavailable",
+                                self.repos.len(),
+                                self.unavailable.len()
+                            );
+                        }
                     }
                     self.extra.running.clear();
                     self.tray_background = false;
-                    if !self.results.is_empty() {
+                    if !category_scan && !self.results.is_empty() {
                         self.persist();
                         let failed = self.results.values().filter(|v| !v.0).count();
                         self.status = format!(
@@ -916,13 +988,7 @@ impl eframe::App for Dashboard {
             && self.confirm.is_none()
             && self.desk.pending.is_empty()
             && self.desk.conflict.is_none();
-        if self.settings.prefs.light == ctx.style().visuals.dark_mode {
-            ctx.set_visuals(if self.settings.prefs.light {
-                egui::Visuals::light()
-            } else {
-                egui::Visuals::dark()
-            });
-        }
+        self.apply_theme(ctx);
         self.tick(ctx, unlocked);
         if !self.studio.quit {
             self.schedule(ctx, unlocked && self.rx.is_none());
@@ -937,22 +1003,6 @@ impl eframe::App for Dashboard {
         if (ctx.zoom_factor() - zoom).abs() > 0.01 {
             ctx.set_zoom_factor(zoom)
         }
-        let [r, g, b] = layout.accent;
-        let color = if layout.accent == [0; 3] {
-            if self.settings.prefs.light {
-                egui::Visuals::light()
-            } else {
-                egui::Visuals::dark()
-            }
-            .selection
-            .bg_fill
-        } else {
-            Color32::from_rgb(r, g, b)
-        };
-        if ctx.style().visuals.selection.bg_fill != color {
-            ctx.style_mut(|s| s.visuals.selection.bg_fill = color)
-        }
-
         let unlocked = unlocked && self.rx.is_none();
         self.toolbar(ctx, unlocked);
         let unlocked = unlocked && self.rx.is_none();
@@ -1004,6 +1054,7 @@ impl eframe::App for Dashboard {
                                 ui.horizontal(|ui| {
                                     if ui.selectable_label(active, name).clicked() {
                                         self.category = None;
+                                        self.nav.show_ignored = false;
                                         self.nav.selected_only = false;
                                         self.settings.prefs.filter = key.into();
                                         self.settings.prefs.query.clear();
@@ -1048,6 +1099,7 @@ impl eframe::App for Dashboard {
                                                 }))
                                         {
                                             self.category = Some(i);
+                                            self.nav.show_ignored = false;
                                             self.settings.prefs.query.clear();
                                             self.settings.prefs.filter.clear();
                                             self.nav.selected_only = false;
@@ -1078,7 +1130,8 @@ impl eframe::App for Dashboard {
                                 self.nav.member_query.clear();
                                 self.nav.members_only = false;
                                 self.nav.anchor = None;
-                                self.editing = true;
+                                self.editing = false;
+                                self.nav.show_ignored = false;
                                 self.settings.categories.push(Category {
                                     name: std::mem::take(&mut self.new_name).trim().into(),
                                     ..Default::default()
@@ -1120,134 +1173,28 @@ impl Dashboard {
                         .collect()
                 });
             }
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Repositories").size(22.).strong());
-                if self.settings.root.is_none() {
-                    if ui.button("Choose folder").clicked() {
-                        folders = rfd::FileDialog::new().pick_folders().unwrap_or_default();
-                    }
-                } else {
-                    ui.menu_button("Folders", |ui| {
-                        let label = if self.category.is_some() {
-                            "Add folders to category…"
-                        } else {
-                            "Add folders…"
-                        };
-                        if ui.button(label).clicked() {
-                            folders = rfd::FileDialog::new().pick_folders().unwrap_or_default();
-                            ui.close_menu();
-                        }
-                        if ui.button("Rescan folders").clicked() {
-                            self.refresh(true);
-                            ui.close_menu();
-                        }
-                        if ui.button("Change workspace folder…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                if let Some(old) = self.settings.root.replace(p.clone()) {
-                                    if self
-                                        .settings
-                                        .categories
-                                        .iter()
-                                        .any(|c| c.folders.contains(&old))
-                                    {
-                                        self.settings.prefs.roots.insert(old);
-                                    }
-                                }
-                                self.settings.prefs.roots.remove(&p);
-                                visible.clear();
-                                self.persist();
-                                self.refresh(false);
-                            }
-                            ui.close_menu();
-                        }
-                    })
-                    .response
-                    .on_hover_text("Drop folders here to discover repositories");
-                }
-                if ui
-                    .add_enabled(
-                        !self.repos.is_empty() || !self.unavailable.is_empty(),
-                        egui::Button::new("Fetch all"),
-                    )
-                    .on_hover_text("Fetch saved repositories without scanning folders")
-                    .clicked()
-                {
-                    self.check_workspace(false, true, BTreeSet::new());
-                }
-            });
             if !folders.is_empty() {
                 self.settings.add_folders(folders, self.category);
                 self.settings.prefs.filter.clear();
                 self.settings.prefs.query.clear();
                 self.nav.selected_only = false;
                 self.persist();
-                self.refresh(false);
+                self.scan_view(false);
+                visible.clear();
                 return;
             }
-            let Some(root) = self.settings.root.clone() else {
-                return;
-            };
-            ui.add(
-                egui::Label::new(RichText::new(root.display().to_string()).weak().small())
-                    .truncate(),
-            )
-            .on_hover_text(root.display().to_string());
-            let mut dirty = false;
-
             if let Some(i) = self.category {
-                let mut clone_here = false;
                 let c = &mut self.settings.categories[i];
-                ui.horizontal_wrapped(|ui| {
-                    if self.editing {
-                        dirty |= ui.text_edit_singleline(&mut c.name).changed()
-                    } else {
-                        ui.heading(&c.name);
-                    }
-                    if ui
-                        .button(if self.editing {
-                            "Done"
-                        } else {
-                            "Edit category"
-                        })
-                        .clicked()
-                    {
-                        self.nav.member_query.clear();
-                        self.nav.members_only = false;
-                        self.nav.anchor = None;
-                        self.editing = !self.editing
-                    }
-                    if !self.editing && ui.button("Clone into category…").clicked() {
-                        clone_here = true;
-                    }
-                });
                 if self.editing {
-                    ui.weak("Drop folders here to add their repositories on each scan.");
-                    egui::ScrollArea::vertical()
-                        .id_salt("linked folders")
-                        .max_height(100.)
-                        .show(ui, |ui| {
-                            c.folders.retain(|folder| {
-                                let unlink = ui
-                                    .horizontal(|ui| {
-                                        let clicked = ui
-                                            .small_button("Unlink")
-                                            .on_hover_text(
-                                                "Keep current members and workspace folder",
-                                            )
-                                            .clicked();
-                                        ui.add(
-                                            egui::Label::new(folder.display().to_string())
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(folder.display().to_string());
-                                        clicked
-                                    })
-                                    .inner;
-                                dirty |= unlink;
-                                !unlink
-                            });
-                        });
+                    let mut dirty = false;
                     ui.horizontal_wrapped(|ui| {
+                        dirty |= ui.text_edit_singleline(&mut c.name).changed();
+                        if ui.button("Done").clicked() {
+                            self.nav.member_query.clear();
+                            self.nav.members_only = false;
+                            self.nav.anchor = None;
+                            self.editing = false;
+                        }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.nav.member_query)
                                 .hint_text("Search all repositories"),
@@ -1300,39 +1247,16 @@ impl Dashboard {
                     }
                     return;
                 }
-                visible.retain(|p| c.members.contains(p));
-                if clone_here {
-                    self.open_desk(vec![], "GitHub browser");
-                    return;
-                }
             }
-            let d = if let Some(i) = self.category {
-                &mut self.settings.categories[i].defaults
-            } else {
-                &mut self.settings.main
-            };
-            ui.collapsing("Commit defaults", |ui| {
-                dirty |= ui
-                    .add(egui::TextEdit::singleline(&mut d.title).hint_text("Commit title"))
-                    .changed();
-                dirty |= ui
-                    .add(
-                        egui::TextEdit::multiline(&mut d.body)
-                            .desired_rows(2)
-                            .hint_text("Message (optional)"),
-                    )
-                    .changed();
+            ui.horizontal_wrapped(|ui| {
+                self.filters(ui, visible);
+                let chosen: Vec<_> = visible
+                    .iter()
+                    .filter(|p| self.settings.selected.contains(*p))
+                    .cloned()
+                    .collect();
+                self.batch_bar(ui, visible, &chosen);
             });
-            if dirty {
-                self.persist()
-            }
-            self.filters(ui, visible);
-            let chosen: Vec<_> = visible
-                .iter()
-                .filter(|p| self.settings.selected.contains(*p))
-                .cloned()
-                .collect();
-            self.batch_bar(ui, visible, &chosen);
         });
         if !self.error.is_empty() {
             ui.colored_label(Color32::LIGHT_RED, &self.error);
@@ -1355,7 +1279,7 @@ impl Dashboard {
                             }
                             Ok(Plan::Commit(files)) => {
                                 ui.colored_label(
-                                    GREEN,
+                                    interface::accent(ui),
                                     format!("Commit and push · {}\n{}", d.title, d.body),
                                 );
                                 ui.monospace(files);
@@ -1489,6 +1413,72 @@ mod tests {
     }
 
     #[test]
+    fn category_scan_isolated_with_shared_folders_and_ignored_subtrees() {
+        let base = std::env::temp_dir().join(format!("ilmek-scope-{}", std::process::id()));
+        let shared = base.join("shared");
+        let project = shared.join("game");
+        let ignored = shared.join("archive/old");
+        let other = base.join("other");
+        for path in [&project, &ignored, &other] {
+            fs::create_dir_all(path).unwrap();
+            output(path, &["init"]).unwrap();
+        }
+        let mut app = Dashboard::default();
+        app.settings.categories = vec![Category::default(), Category::default()];
+        app.settings.add_folders(vec![shared.clone()], Some(0));
+        app.settings
+            .add_folders(vec![shared.clone(), other.clone()], Some(1));
+        app.settings.categories[0]
+            .ignored
+            .insert(shared.join("archive"));
+        app.settings.categories[1].members.insert(other.clone());
+        app.settings.selected.insert(other.clone());
+        app.settings.repositories = Some(BTreeSet::from([other.clone()]));
+        app.repos.push(other.clone());
+        app.results
+            .insert(other.clone(), (true, "unchanged".into()));
+        app.category = Some(0);
+        app.scan_view(false);
+        let events: Vec<_> = app.rx.take().unwrap().into_iter().collect();
+        assert!(events.iter().any(
+            |e| matches!(e, Event::Found(paths, _) if paths == std::slice::from_ref(&project))
+        ));
+        let (tx, rx) = channel();
+        for event in events {
+            tx.send(event).unwrap();
+        }
+        drop(tx);
+        app.rx = Some(rx);
+        app.poll(&egui::Context::default());
+        assert!(app.details.contains_key(&project));
+        assert!(!app.details.contains_key(&ignored));
+        assert!(!app.details.contains_key(&other));
+        assert_eq!(app.results[&other].1, "unchanged");
+        assert_eq!(
+            app.settings.categories[1].members,
+            BTreeSet::from([other.clone()])
+        );
+        assert!(app.settings.categories[0].includes(&project));
+        assert!(app.settings.root.is_none() && app.settings.prefs.roots.is_empty());
+        // Fetch also works for manual members with no scan roots, and never
+        // discovers siblings or refreshes a different category.
+        app.settings.categories[0].folders.clear();
+        app.settings.categories[0].members.insert(ignored.clone());
+        app.repos.push(ignored.clone());
+        app.check_scope(false, true, BTreeSet::new(), Some(0));
+        let events: Vec<_> = app.rx.take().unwrap().into_iter().collect();
+        assert!(matches!(&events[..], [Event::Status(p, Ok(_))] if p == &project));
+        app.settings.categories[0].folders.insert(shared.clone());
+        let mut restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&app.settings).unwrap()).unwrap();
+        assert_eq!(restored.saved_paths(), BTreeSet::from([project, other]));
+        restored.include_discovered(&ignored);
+        assert!(restored.categories[1].includes(&ignored));
+        assert!(!restored.categories[0].includes(&ignored));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn category_folders_survive_reload_and_match_nested_repositories() {
         let mut settings: Settings = serde_json::from_str(r#"{"categories":[{"name":"Work","members":["manual"],"defaults":{"title":"","body":""}}]}"#).unwrap();
         let base = std::env::temp_dir().join(format!("ilmek-category-{}", std::process::id()));
@@ -1500,7 +1490,7 @@ mod tests {
         settings.add_folders(vec![folder.clone(), folder.clone()], Some(0));
         let mut restored: Settings =
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-        assert_eq!(restored.prefs.roots, BTreeSet::from([folder.clone()]));
+        assert!(restored.prefs.roots.is_empty());
         for path in scan(folder).0 {
             restored.include_discovered(&path);
         }

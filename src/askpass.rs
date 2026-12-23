@@ -23,6 +23,25 @@ thread_local! {static SILENT:std::cell::Cell<bool>=const{std::cell::Cell::new(fa
 pub fn background() {
     SILENT.set(true)
 }
+
+// GitHub API access and Git HTTPS authentication are separate. Append the
+// CLI after existing helpers, only for this process and the exact HTTPS host.
+// Git appends the credential operation (get/store/erase) to this fixed script.
+fn github_helper(command: &mut Command, executable: &std::ffi::OsStr) {
+    command.env("ILMEK_GH_HELPER", executable).args([
+        "-c",
+        r#"credential.https://github.com.helper=!"$ILMEK_GH_HELPER" auth git-credential"#,
+    ]);
+}
+
+pub fn configure_git(command: &mut Command) {
+    let cli = crate::tools::github_cli();
+    if !cfg!(windows) || std::path::Path::new(cli.get_program()).is_absolute() {
+        github_helper(command, cli.get_program());
+    }
+    configure(command);
+}
+
 pub fn configure(command: &mut Command) {
     if SILENT.get() {
         command
@@ -141,6 +160,63 @@ pub fn dispatch() {
         }),
     );
     std::process::exit(1)
+}
+
+#[test]
+fn github_helper_is_scoped_and_respects_existing_helpers() {
+    use std::{fs, io::Write, process::Stdio};
+    let root = env::temp_dir().join(format!("ilmek helper {}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let helper = root.join("mock gh");
+    fs::write(&helper, b"#!/bin/sh\n[ \"$1 $2 $3\" = 'auth git-credential get' ] || exit 1\necho username=sample\necho password=dummy\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let lookup = |url: &str, existing: bool| {
+        let mut cmd = crate::git(&root);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", root.join("empty.config"))
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_COUNT", "0")
+            .env("GIT_ASKPASS", "")
+            .env_remove("SSH_ASKPASS")
+            .args(["-c", "credential.https://github.com.helper="]);
+        if existing {
+            cmd.args([
+                "-c",
+                "credential.helper=!echo username=existing; echo password=local; :",
+            ]);
+        }
+        github_helper(&mut cmd, helper.as_os_str());
+        let mut child = cmd
+            .args(["credential", "fill"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let github = "https://github.com/example/sample.git";
+    let result = lookup(github, false);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("username=sample"));
+    assert!(String::from_utf8_lossy(&lookup(github, true).stdout).contains("username=existing"));
+    for url in [
+        "https://github.com.example.org/a",
+        "http://github.com/a",
+        "https://gitlab.com/a",
+    ] {
+        assert!(!lookup(url, false).status.success());
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

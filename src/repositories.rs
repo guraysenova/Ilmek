@@ -24,6 +24,13 @@ pub fn ignored(path: &Path, folders: &BTreeSet<PathBuf>) -> bool {
 }
 
 impl Settings {
+    pub fn has_workspace(&self) -> bool {
+        self.root.is_some()
+            || self
+                .categories
+                .iter()
+                .any(|c| !c.folders.is_empty() || !c.members.is_empty())
+    }
     // Old settings contain only paths referenced by user choices. Never walk a
     // directory to fill a missing cache, and distinguish an intentionally empty list.
     pub fn saved_paths(&mut self) -> BTreeSet<PathBuf> {
@@ -37,19 +44,21 @@ impl Settings {
                 .cloned()
                 .collect()
         });
+        let allowed = |path: &Path| {
+            !path.iter().any(|part| {
+                part == ".git" || self.prefs.excluded.split(',').any(|v| part == v.trim())
+            })
+        };
         saved.retain(|path| {
             path.is_absolute()
                 && !path
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir))
-                && self.root.iter().chain(&self.prefs.roots).any(|root| {
-                    path.strip_prefix(root).is_ok_and(|rel| {
-                        !rel.iter().any(|part| {
-                            part == ".git"
-                                || self.prefs.excluded.split(',').any(|v| part == v.trim())
-                        })
-                    })
-                })
+                && (self.root.iter().chain(&self.prefs.roots)
+                    .chain(self.categories.iter().flat_map(|c| &c.folders))
+                    .any(|root| path.strip_prefix(root).is_ok_and(allowed))
+                    // Unlinking stops discovery without forgetting existing members.
+                    || (self.categories.iter().any(|c| c.members.contains(path)) && allowed(path)))
         });
         self.repositories = Some(saved.clone());
         saved.retain(|path| !ignored(path, &self.ignored));
@@ -77,7 +86,7 @@ pub fn unavailable_reason(path: &Path) -> Option<String> {
 
 impl Dashboard {
     pub fn start_workspace(&mut self) {
-        if self.settings.root.is_none() {
+        if !self.settings.has_workspace() {
             return;
         }
         self.tray_background = true;
@@ -125,7 +134,7 @@ impl Dashboard {
                 for (path, reason) in &self.unavailable {
                     if self
                         .category
-                        .is_some_and(|i| !self.settings.categories[i].members.contains(path))
+                        .is_some_and(|i| !self.settings.categories[i].includes(path))
                         || (self.nav.selected_only && !self.settings.selected.contains(path))
                         || !desk::matches_filter(
                             &prefs.filter,

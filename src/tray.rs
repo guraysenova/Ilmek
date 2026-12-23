@@ -52,7 +52,7 @@ fn targets(app: &Dashboard, action: &str) -> Vec<PathBuf> {
     };
     app.repos
         .iter()
-        .filter(|p| c.members.contains(*p))
+        .filter(|p| c.includes(p))
         .cloned()
         .collect()
 }
@@ -843,6 +843,7 @@ fn tray_push_templates() {
         name: "Tools".into(),
         folders: Default::default(),
         excluded_members: Default::default(),
+        ignored: Default::default(),
         members: BTreeSet::from([p.clone()]),
         defaults: Defaults {
             title: "Category {repo}".into(),

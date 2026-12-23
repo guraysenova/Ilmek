@@ -2,16 +2,16 @@
 
 ## Getting around
 
-Ilmek restores saved repositories immediately and fetches them in the background on startup. **Fetch all** checks those paths again without searching for new repositories. **Folders → Rescan folders** discovers new repositories and fetches updates. Earlier versions saved only some paths, such as checked repositories and recent tabs. After upgrading, use **Folders → Rescan folders** once to fill in any missing projects.
+Ilmek restores saved repositories immediately and fetches them in the background on startup. **Fetch all** checks those paths again without searching for new repositories. **Scan** discovers new repositories and fetches updates. Earlier versions saved only some paths, such as checked repositories and recent tabs. After upgrading, use **Scan** once to fill in any missing projects.
 
 A grey entry explains why a saved checkout is unavailable. **Delete entry** forgets that path without deleting files. If a drive is offline, reconnect it and choose **Fetch all** instead. Unavailable entries are excluded from bulk, tray and scheduled actions. A network failure alone leaves the local checkout usable.
 
-Choose or drop a trusted parent folder and use the sidebar to jump to local changes, favorites, incoming commits, or conflicts. Click a column heading to sort and click again to reverse. Press Ctrl/Cmd+F to search as you type. Every word must match the repository name, path or branch, in any order and ignoring case. For example, `api login` finds `team/api` on `feature/login`. **Clear search** keeps your other filters and checked rows. Ctrl/Cmd+R rescans and fetches.
+Choose or drop a trusted parent folder and use the sidebar to jump to local changes, favorites, incoming commits, or conflicts. Click a column heading to sort and click again to reverse. Press Ctrl/Cmd+F to search as you type. Every word must match the repository name, path or branch, in any order and ignoring case. For example, `api login` finds `team/api` on `feature/login`. Pressing Escape in search clears the query and keeps your other filters and checked rows. Ctrl/Cmd+R rescans and fetches.
 
 - Click a repository name to work on it, or use its three-dot menu for quick actions. Right-clicking the name opens the same menu. **Open or copy** contains folder, terminal, VS Code and clipboard actions.
 - Shift-click checkboxes to select a range. **Selection** lets you check, clear or invert the visible rows. Use **Checked only** to inspect your selection. Hidden checks stay saved and are excluded from list actions.
 - **All shown** operates on every visible repository. **Actions · checked** targets only visible checked repositories. Ctrl/Cmd+K opens action search for that selection.
-- **Settings** opens folders, appearance, tray behavior, sync and workflows. **Manage** offers Activity, Workflows, Keyboard shortcuts and Quit Ilmek. Change the theme in **Settings → Appearance**. **Hosting** contains the repository browser and account controls.
+- On the list, open **Menu** for Clone / New, Settings, Hosting, Manage and recent repositories. **Settings** opens folders, appearance, tray behavior, sync and workflows. **Manage** offers Activity, Workflows, Keyboard shortcuts and Quit Ilmek. Change the theme in **Settings → Appearance**. **Hosting** contains the repository browser and account controls.
 - Escape returns to the list when focus is outside an editor. You can also use **Back to list**.
 
 
@@ -23,7 +23,7 @@ Selections are remembered by absolute path in Ilmek/settings.json under the OS c
 
 - **All** applies to every repository currently listed. **Selected** applies only to checked rows.
 - Pull runs `git pull --ff-only --no-rebase --no-autostash`. Diverged branches require manual resolution.
-- Push compares HEAD with the locally recorded upstream. **Folders → Rescan folders** scans directories and fetches remote updates without merging. Startup fetches saved repositories without prompting for credentials. A failed fetch is labeled as cached. Hover over counts to see the upstream branch. Use matching upstream and push destinations.
+- Push compares HEAD with the locally recorded upstream. **Scan** scans directories and fetches remote updates without merging. Startup fetches saved repositories without prompting for credentials. A failed fetch is labeled as cached. Hover over counts to see the upstream branch. Use matching upstream and push destinations.
 - Existing outgoing commits are pushed first, leaving local edits alone. Otherwise, if files changed and a title is set, confirmation runs `git add -A`, commits with the title and optional message, then runs `git push`. Check the file list for secrets and unwanted files. The preview shows paths and status, not a frozen snapshot of contents. Avoid editing files during a batch. Failed commits can leave files staged. Failed pushes leave local commits intact.
 - Clean repositories with no outgoing commits are skipped. Missing upstream or a missing required title is reported per repository.
 - Commands run in order per repository, with a configurable limit on parallel repositories. Expand a result to see Git output. Failures do not roll back earlier successes. Terminal credential prompts are disabled. Wait for operations to finish before closing.
@@ -38,13 +38,17 @@ Select a repository to open a local copy or choose a destination for a new clone
 
 ## Categories
 
-Drop one or more trusted folders onto a sidebar category, or open a category and use **Folders → Add folders to category…**. Dropping onto the list uses the current category. Choose **All repositories** first to add folders without assigning a category. Ilmek scans locally and remembers each folder. Use **Folders → Rescan folders** to discover new repositories later and fetch updates.
+Choose a sidebar category. Open **Folders** in the top bar to add, change or unlink scan locations. **Ignored** hides a folder and its descendants from that category, including its tray actions. **Include** removes the rule. Workspace exclusions still apply. Categories can share a folder and ignore different subfolders.
 
-Scans add newly discovered repositories to linked categories. If you remove a repository from a category, it stays out across scans and restarts until you explicitly add it again. The sidebar, editor and tray count available members. Search and filters can reduce the number shown without changing that total. **Edit category → Unlink** stops automatic assignment and keeps existing members. Unlinking or deleting a category leaves its folders in the workspace. Manage additional folders in **Settings → Folders & scanning**. Expand **Scan exclusions** to skip directory names or specific folders.
+After editing folders, choose **Scan** (Ctrl+R or Command+R) to discover and fetch repositories in those folders only. Dropping trusted folders onto a category adds them and scans locally. New discoveries appear in **All repositories**, but a category scan assigns them only to that category. Changing or unlinking a scan folder keeps existing members. Remove unwanted members in **Folders → Edit category**. They stay out across scans and restarts until explicitly added again.
 
-Check repositories and choose **Categories…** to add or remove multiple memberships, or right-click a repository name to manage it individually. You can also enter a sidebar name and click **+ Add category**. Use **Edit category** to search all paths, filter to members, add or remove the shown group, rename or delete the category. Deleting a category keeps the repositories on disk. Repositories can belong to several categories. Selection checkboxes outside edit mode are shared across views.
+In both views, **↓ Pull** fast-forwards the shown repositories. **↑ Commit & Push** opens a review with the current view’s commit defaults. Both actions follow search and filters. **Fetch all** checks saved repositories in the current workspace or category regardless of filters. To target only checked rows, use **Pull checked** or **Push checked**. Scanning uses the folder rules regardless of filters.
 
-Expand **Commit defaults** in each view to set independent defaults. All actions apply to the visible view. Selected actions use checked repositories within it.
+Choose **All repositories → Folders** to manage workspace folders and ignored paths. Unlinking the primary folder promotes the next folder. Workspace ignores apply across all categories. Workspace scans can assign discoveries to matching categories. Existing workspace folders from earlier versions remain configured. Manage them independently under **Settings → Folders & scanning**.
+
+Check repositories and choose **Categories…** to add or remove multiple memberships, or right-click a repository name to manage it individually. You can also enter a sidebar name and click **+ Add category**. Use **Folders → Edit category** to search all paths, filter to members, add or remove the shown group, rename or delete the category. Deleting a category keeps the repositories on disk. Repositories can belong to several categories. Selection checkboxes outside edit mode are shared across views.
+
+Open **Commit message** in the top right to edit the default title and optional description. Edits save automatically for the current view. On narrow windows this button reads **Message**.
 
 ## Build
 
@@ -54,7 +58,9 @@ Pushing a tag matching the Cargo.toml version (for example `v0.1.0`) also prepar
 
 ## GitHub HTTPS sign-in
 
-When Git needs credentials during a manual fetch, pull or push, the dashboard can prompt for a GitHub username and personal access token. Use a token authorized for the relevant repositories. Git handles persistence through its credential helper. The dashboard does not save tokens in settings. Existing GIT_ASKPASS or SSH_ASKPASS overrides take precedence. After cancellation or failed authentication, retry the operation to prompt again.
+For HTTPS repositories on github.com, Ilmek lets Git try its existing credential helpers first, then the installed GitHub CLI. This fallback applies to Git commands launched by Ilmek and leaves global Git settings unchanged. SSH remotes still use SSH keys. If a different account is used, check your configured Git helper and the active GitHub CLI account under **Hosting → Accounts**.
+
+If helpers cannot sign in during a manual fetch, pull or push, the dashboard can prompt for a GitHub username and personal access token. Use a token authorized for the relevant repositories. Git handles persistence through its credential helper. The dashboard does not save tokens in settings. Existing GIT_ASKPASS or SSH_ASKPASS overrides take precedence over the dashboard prompt. After cancellation or failed authentication, retry the operation to prompt again.
 
 ## Repository workbench
 
@@ -91,7 +97,11 @@ Use **Manage → Activity** to filter or export completed operations. **Manage �
 
 ## Desktop, schedules and GitHub cards
 
-Under **Settings → Appearance**, choose sidebar placement and sort order from the dropdowns. Expand **Visible details** to adjust directories, status lines and recent tabs. **Layout presets** saves these choices along with zoom, row spacing and accent color. Closing the window keeps tray actions and schedules available by default. Linux requires a StatusNotifierItem host. The app needs to stay running for schedules.
+Under **Settings → Appearance**, choose Dark, Light, Midnight, Forest, Plum or Sand. Select **Customize** to start from the active palette. Choose a name and edit the background, panels, buttons, text, accent and selection colors. The sample updates while you edit. **Save & apply** creates a theme. When editing a saved theme, keep its name to update it or give it a new name to save a copy. Cancel leaves the active theme unchanged.
+
+**Export theme** writes only the theme name, format version and six RGB colors to JSON. Use **Import theme** to preview a shared file such as [Harbor](themes/harbor.json). Pick an unused name before saving. You can also import VS Code color themes in plain JSON with `colors.editor.background` and `colors.editor.foreground` (or `foreground`) in #RRGGBB format. Ilmek maps compatible interface colors and fills in missing ones. It ignores syntax rules and alpha channels. Files must be at most 512 KiB. Comments, trailing commas, extension packages and inherited colors are unsupported.
+
+Choose sidebar placement and sort order from the dropdowns. Expand **Visible details** to adjust directories, status lines and recent tabs. **Layout presets** saves these choices along with zoom, row spacing and a selection color override. Choose **Use theme color** to clear the override. Closing the window keeps tray actions and schedules available by default. Linux requires a StatusNotifierItem host. The app needs to stay running for schedules.
 
 In a repository, append actions to a saved workflow. Check target repositories and choose **Settings → Workflows**. Set an interval or a local time and weekdays. Calendar jobs can catch up later on the same day. Scheduled jobs snapshot their templates, parameters and target paths. Only fetch and selected inspection commands can run unattended. Other workflows appear under **Due** for review. Parameters are saved as plain settings, so never enter secrets. Imported settings omit schedules and update trust configuration.
 
@@ -104,12 +114,12 @@ Use **Hosting → GitHub tools** for GitHub CLI repository commands. With a save
 Right-click the repository name in the workspace list and choose **Remove or ignore**.
 
 - **Remove from list** hides this row across restarts until the next manual scan. Files, checked state and category memberships stay intact.
-- **Ignore repository** saves its folder in **Settings → Folders & scanning → Scan exclusions**. Scans skip the folder and every repository beneath it, even across restarts. Use **Ignore folder…** there to skip a whole parent directory. **Unignore** restores known paths without fetching. Use **Folders → Rescan folders** to discover additional checkouts. If a parent is still ignored, its children stay hidden.
+- **Ignore repository** saves its folder in **Settings → Folders & scanning → Scan exclusions**. Scans skip the folder and every repository beneath it, even across restarts. Use **Ignore folder…** there to skip a whole parent directory. **Unignore** restores known paths without fetching. Use **Scan** to discover additional checkouts. If a parent is still ignored, its children stay hidden.
 - **Delete local repository…** previews the path, current commit and Git status before asking to move the entire local folder to Trash or the Recycle Bin. This includes untracked files, ignored files, nested repositories and unpublished history. Check the folder for files Git does not list. The remote is unchanged. Linked worktrees are excluded.
 
 ## Signed update publishing
 
-For a manual check, enter the repository that hosts releases under **Settings → Updates**. The check uses curl to read the latest public release. It needs no signing key. A check alone leaves the installed files unchanged. Choose **Download releases** to install the appropriate package manually. The v0.1.3 packages do not include signed automatic updates.
+For a manual check, enter the repository that hosts releases under **Settings → Updates**. The check uses curl to read the latest public release. It needs no signing key. A check alone leaves the installed files unchanged. Choose **Download releases** to install the appropriate package manually. The v0.1.4 build workflow does not sign automatic updates.
 
 Automatic updates default to off. Use a trusted GitHub owner/repository and the base64 line of the publisher's Minisign public key under **Settings → Updates**. The app checks the latest GitHub release on startup and daily when enabled. The check uses the installed GitHub CLI. Only a newer semantic version with a verified signature and matching signed repository, tag and asset name is eligible. An update replaces the writable executable on disk. Restart to use it. Use your package manager for system-owned installs. Publisher signing of macOS executables and the matching bundle is required to preserve a valid distribution signature.
 
@@ -137,7 +147,7 @@ Click **Incoming commits**, **Outgoing commits** or **Local changes** in the Ilm
 
 ### Background fetch, pull and push
 
-**Fetch all** updates tracking data for every discovered repository with a remote. **Fetch all by category** limits the operation to discovered members of one category. Both leave the checked-out branch and local edits alone. Use **Folders → Rescan folders** to discover new repositories.
+**Fetch all** updates tracking data for every discovered repository with a remote. **Fetch all by category** limits the operation to discovered members of one category. Both leave the checked-out branch and local edits alone. Use **Scan** to discover new repositories.
 
 Only **Show Ilmek** asks to bring the window forward. On macOS the menu bar uses a white loop with a transparent background as a template image. The Dock keeps the full-color loop.
 

@@ -12,10 +12,12 @@ import threading
 
 class Fixture(http.server.BaseHTTPRequestHandler):
     def respond(self, data, status=200):
+        payload = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+        self.wfile.write(payload)
 
     def do_GET(self):
         auth = self.headers.get("Authorization")

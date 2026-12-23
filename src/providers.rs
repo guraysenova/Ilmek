@@ -370,17 +370,18 @@ impl Client {
     }
     fn get(&self, endpoint: &str, post: Option<&str>) -> Result<Value> {
         if self.cli {
-            let local = dirs::home_dir().unwrap_or_default().join(".local/bin/gh");
-            let mut cmd = if local.is_file() {
-                Command::new(local)
-            } else {
-                Command::new("gh")
-            };
+            let mut cmd = tools::github_cli();
             cmd.env("GH_PROMPT_DISABLED", "1");
             cmd.args(["api", "--hostname", "github.com", endpoint]);
             return json_response(command(&mut cmd, None)?);
         }
         let mut cmd = Command::new("curl");
+        // Windows Schannel ignores CURL_CA_BUNDLE. Trust only the test fixture's
+        // temporary CA for the loopback test, without changing the system store.
+        #[cfg(all(windows, test))]
+        if let Some(cert) = std::env::var_os("CURL_CA_BUNDLE") {
+            cmd.args(["-q", "--cacert"]).arg(cert);
+        }
         cmd.args([
             "-q",
             "--silent",

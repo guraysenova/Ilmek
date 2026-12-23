@@ -163,9 +163,22 @@ impl Dashboard {
         dirty |= ui
             .add(egui::Slider::new(&mut l.scale, 80..=160).text("Interface size %"))
             .changed();
-        ui.horizontal(|ui| {
-            ui.label("Selection color");
-            dirty |= ui.color_edit_button_srgb(&mut l.accent).changed()
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Layout selection override");
+            let mut selection = if l.accent == [0; 3] {
+                let [r, g, b, _] = ui.visuals().selection.bg_fill.to_array();
+                [r, g, b]
+            } else {
+                l.accent
+            };
+            if ui.color_edit_button_srgb(&mut selection).changed() {
+                l.accent = selection;
+                dirty = true;
+            }
+            if l.accent != [0; 3] && ui.button("Use theme color").clicked() {
+                l.accent = [0; 3];
+                dirty = true;
+            }
         });
         ui.collapsing("Layout presets", |ui| {
             ui.horizontal_wrapped(|ui| {

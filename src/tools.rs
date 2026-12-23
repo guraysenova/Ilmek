@@ -111,18 +111,47 @@ pub fn layout(log: &str) -> Vec<Node> {
     }
     nodes
 }
-pub fn gh() -> Command {
-    let local = dirs::home_dir().unwrap_or_default().join(".local/bin/gh");
-    let mut c = if local.is_file() {
-        Command::new(local)
-    } else {
-        Command::new("gh")
-    };
+fn gh_program(candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    candidates
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap_or_else(|| "gh".into())
+}
+
+pub fn github_cli() -> Command {
+    let local = dirs::home_dir().map(|home| {
+        home.join(".local/bin")
+            .join(format!("gh{}", std::env::consts::EXE_SUFFIX))
+    });
+    let candidates = std::env::var_os("ILMEK_GH_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(local);
+    // A desktop process can inherit an old PATH after the Windows installer runs.
     #[cfg(windows)]
-    {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(windows)]
+    let candidates = candidates
+        .chain(std::env::split_paths(&path).map(|dir| dir.join("gh.exe")))
+        .chain(
+            ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(|dir| PathBuf::from(dir).join("GitHub CLI/gh.exe")),
+        );
+    let c = Command::new(gh_program(candidates));
+    #[cfg(windows)]
+    let c = {
         use std::os::windows::process::CommandExt;
+        let mut c = c;
         c.creation_flags(0x08000000);
-    }
+        c
+    };
+    c
+}
+
+pub fn gh() -> Command {
+    let mut c = github_cli();
     c.env_remove("GITHUB_TOKEN")
         .env_remove("GH_TOKEN")
         .stdin(Stdio::null());
@@ -550,7 +579,7 @@ impl Dashboard {
         let focus = ctx.input(|i| i.focused);
         let regained = focus && !self.extra.focused;
         self.extra.focused = focus;
-        if !unlocked || self.settings.root.is_none() || self.editing {
+        if !unlocked || !self.settings.has_workspace() || self.editing {
             return;
         }
         let prefs = &self.settings.prefs;
@@ -678,6 +707,31 @@ self.desk.pending=vec![(p,vec![vec!["dashboard".into(),"rebase".into(),r.head.cl
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_cli_uses_installed_executable_before_path_fallback() {
+        let exe = std::env::current_exe().unwrap();
+        let missing = exe.join("missing");
+        assert_eq!(
+            gh_program([PathBuf::from("gh.exe"), missing.clone(), exe.clone()]),
+            exe
+        );
+        assert_eq!(gh_program([missing]), PathBuf::from("gh"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn github_cli_prefers_custom_install_to_standard_location() {
+        let root = std::env::temp_dir().join(format!("ilmek-cli-{}", std::process::id()));
+        let custom = root.join("Custom location/gh.exe");
+        let standard = root.join("GitHub CLI/gh.exe");
+        for file in [&custom, &standard] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, []).unwrap();
+        }
+        assert_eq!(gh_program([custom.clone(), standard.clone()]), custom);
+        fs::remove_file(&custom).unwrap();
+        assert_eq!(gh_program([custom, standard.clone()]), standard);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn graph_merge() {
         let log = [

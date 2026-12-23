@@ -613,11 +613,20 @@ mod tests {
         assert!(c.stat.contains("sample"));
         desk::execute_step(&root, &merge(feature, 1)).unwrap();
         assert_eq!(run(&["rev-parse", "HEAD"]), feature.oid);
-        run(&["remote", "add", "origin", "."]);
-        run(&["update-ref", "refs/remotes/origin/next", "HEAD"]);
+        run(&["init", "--bare", ".git/upstream.git"]);
+        run(&["remote", "add", "origin", ".git/upstream.git"]);
+        desk::execute_step(&root, &create(&root, "next", None).unwrap()).unwrap();
+        let publish = ["git", "push", "-u", "origin", "HEAD"].map(String::from);
+        desk::execute_step(&root, &publish).unwrap();
+        assert_eq!(run(&["rev-parse", "@{upstream}"]), feature.oid);
+        desk::execute_step(&root, &switch(main)).unwrap();
+        run(&["branch", "-d", "next"]);
+        run(&["branch", "-rd", "origin/next"]);
+        desk::execute_step(&root, &["git".into(), "fetch".into()]).unwrap();
         let remote = list(&root).unwrap().into_iter().find(|b| b.remote).unwrap();
         desk::execute_step(&root, &switch(&remote)).unwrap();
         assert_eq!(run(&["branch", "--show-current"]), "next");
+        assert_eq!(run(&["rev-parse", "@{upstream}"]), feature.oid);
         fs::remove_dir_all(root).unwrap();
     }
 }

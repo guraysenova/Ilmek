@@ -13,18 +13,19 @@
 
 Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built with Rust and egui. Point it at a folder and it finds the Git repositories inside. See the current branch, changed files and incoming and outgoing commits for each project in one view.
 
-[Download v0.1.3](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.3) · [Changelog](CHANGELOG.md) · [Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
+[Download the latest release](https://github.com/guraysenova/Ilmek/releases/latest) · [Changelog](CHANGELOG.md) · [Get started](#get-started) · [Strengths](#where-ilmek-helps) · [Limitations](#current-limitations) · [User guide](docs/user-guide.md) · [Contribute](CONTRIBUTING.md)
+
+## New in v0.1.4
+
+- **Scan one category.** Each category has its own folders and ignored paths. For example, Games and Tools can share a folder while only Games skips its archive. Workspace exclusions still apply everywhere.
+- **See more repositories at once.** The workspace and categories share one top bar. Open **Folders** to manage scan locations or **Commit message** to edit the current view’s defaults. Search by repository, path or branch.
+- **Choose what to sync.** **Scan** discovers repositories and fetches updates. **Fetch all** checks known repositories in the current view. **↓ Pull** and **↑ Commit & Push** follow your filters. Review the proposed commits before pushing.
+- **Make Ilmek your own.** Open **Menu → Settings → Appearance** to choose Dark, Light, Midnight, Forest, Plum or Sand. Customize six colors, preview the result and share themes as JSON. Try [Harbor](docs/themes/harbor.json) or import a compatible VS Code color theme.
+- **Reuse your GitHub CLI login.** For HTTPS operations on github.com, Ilmek can use your signed-in CLI account when existing Git credential helpers return no credentials. [Custom installations are supported](docs/providers.md).
+
+See the [full changelog](CHANGELOG.md) for upgrade notes and earlier releases. The workspace screenshot below shows the previous toolbar with sample repositories.
 
 ![Ilmek showing nine repositories with branch, changed files, ahead and behind counts and three checked projects](docs/images/workspace.png)
-
-## New in v0.1.3
-
-- **Link folders to categories.** Drop a trusted folder onto a sidebar category to find its repositories. Link as many folders as you need. Future rescans pick up new checkouts and respect repositories you removed from the category.
-- **Pull or push from Changes.** The header stays available when the working tree is clean. Select individual lines with the plus and minus markers in the diff.
-- **See which way commits will move.** Sync lists incoming and outgoing commits with both branch names. Conflicts tells you when the files are resolved but a merge, rebase or cherry-pick still needs to finish.
-- **Find the controls you need.** Common actions stay visible. Search other commands with Ctrl/Cmd+K or open Settings with Ctrl/Cmd+, and search by keyword.
-
-See the [full changelog](CHANGELOG.md) for upgrade notes, fixes and earlier releases. Screenshots use sample repositories.
 
 ## Where Ilmek helps
 
@@ -61,7 +62,7 @@ In **Branches**, select a branch to see what a merge would bring into your curre
 - **Batch operations are independent.** If one push fails, earlier successful pushes remain on their remotes. Check the result for each repository before retrying.
 - **Pull All only fast-forwards.** Diverged branches need individual attention. Fetch first when you need current ahead and behind counts.
 - **Hosting features vary.** Review lists show the first page of results. Open the provider link for comments, approvals and remote merges. Generic Git servers need a list of clone URLs.
-- **Git and API credentials are separate.** Profile tokens last for the session. Git uses your configured credential helper or SSH keys for network operations.
+- **Git and API credentials are separate.** Profile tokens last for the session. Git uses your configured credential helper, the GitHub CLI fallback for github.com HTTPS, or SSH keys.
 - **Background jobs need Ilmek running.** Closing to the tray keeps it available. Linux tray support depends on the desktop environment.
 - **Early release.** Provider tests use fixtures and a local HTTPS server. Live enterprise configurations and native Windows and Linux desktop behavior need more testing. The local macOS package is ad hoc signed.
 
@@ -77,8 +78,8 @@ cd Ilmek
 cargo run --locked --release
 ```
 
-1. Choose a trusted parent folder or drop it onto the repository list. Drop it onto a sidebar category to group the repositories found inside. Git commands may invoke hooks or credential helpers.
-2. Use **Folders → Rescan folders** to discover new repositories and fetch tracking information. Ilmek remembers the list across restarts.
+1. Choose **Folders → Add folders** in the top bar or drop a trusted parent folder onto the repository list. Drop it onto a sidebar category to group the repositories found inside. Git commands may invoke hooks or credential helpers.
+2. Use **Scan** to discover repositories and fetch tracking information in the current view. **Fetch all** checks saved repositories without scanning. Ilmek remembers the list across restarts.
 3. Check a few repositories or make a category. Confirm the displayed count before your first batch action.
 
 No hosting account is required to work with local repositories. Configure Git credentials and upstream branches before syncing. Provider browsing, update checks and optional model requests use curl. The GitHub CLI enables device sign-in and advanced GitHub operations.
@@ -113,7 +114,7 @@ AI assistance is off by default. Connect a local or remote model to draft a comm
 
 ## Contributing
 
-**We’re looking for UI/UX contributors.** Can you tell at a glance which repositories **Push checked** will affect? Can you review a diff comfortably in a narrow window? Try a task in either theme and [open an issue](https://github.com/guraysenova/Ilmek/issues) with a sketch, an annotated screenshot using sample data, or a short account of where you got stuck. Design feedback is welcome even if you don’t write Rust.
+**We’re looking for UI/UX contributors.** Can you tell at a glance which repositories **Push checked** will affect? Can you review a diff comfortably in a narrow window? Try a task in your preferred theme and [open an issue](https://github.com/guraysenova/Ilmek/issues) with a sketch, an annotated screenshot using sample data, or a short account of where you got stuck. Design feedback is welcome even if you don’t write Rust.
 
 Reports from real multi-repository workflows are especially useful. Include your operating system, Git version, steps to reproduce and what you expected. Remove private paths, tokens and remote URLs.
 

@@ -1,5 +1,25 @@
 # Ilmek changelog
 
+## [0.1.4](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.4) — 2026-12-23
+
+### Workspace and categories
+
+- Manage folders and ignored paths in the same top bar for the workspace and each category. Category scans discover and fetch only within the linked folders. Ignoring a path in a category also excludes it from that category’s tray actions.
+- **Fetch all** checks saved members, including manually added repositories. Search and status filters narrow the targets for **↓ Pull** and **↑ Commit & Push**. Checked actions remain separate.
+- Search and commit defaults moved to the top right. Open **Menu** for settings, hosting, recent repositories and application commands.
+
+### Appearance
+
+- Added Midnight, Forest, Plum and Sand alongside Dark and Light. Customize a palette with a live sample and contrast checks. Import and export Ilmek themes or import compatible VS Code color-theme JSON.
+
+### GitHub authentication
+
+- GitHub HTTPS commands can fall back to GitHub CLI after existing credential helpers. Ilmek also checks standard Windows installation directories and supports an explicit executable path through `ILMEK_GH_PATH`.
+
+**Upgrading:** Existing workspace folders, category memberships, light or dark preference and layout selection overrides are retained. Review **All repositories → Folders** if an older version added a category folder to the workspace. Unlinking a workspace folder now leaves category links intact.
+
+[Compare v0.1.3 with v0.1.4](https://github.com/guraysenova/Ilmek/compare/v0.1.3...v0.1.4)
+
 ## [0.1.3](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.3) — 2026-12-22
 
 Drop trusted folders onto a category to keep related repositories together. Open a repository to pull or push from Changes, compare incoming and outgoing commits in Sync, and see which Git operation still needs attention in Conflicts.

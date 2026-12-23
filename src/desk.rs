@@ -19,6 +19,8 @@ pub struct Prefs {
     pub clone_destinations: BTreeMap<String, PathBuf>,
     pub favorites: BTreeSet<PathBuf>,
     pub light: bool,
+    pub theme: String,
+    pub themes: BTreeMap<String, themes::Palette>,
     pub unified_diff: bool,
     pub log: Vec<String>,
     pub filter: String,
@@ -167,29 +169,27 @@ pub fn execute_step(p: &Path, args: &[String]) -> Result<String, String> {
         return tools::rewrite(p, &args[2], &args[3]);
     }
     let mut cmd = if args[0] == "gh" {
-        let local = dirs::home_dir().unwrap_or_default().join(".local/bin/gh");
-        let mut c = if local.is_file() {
-            Command::new(local)
-        } else {
-            Command::new("gh")
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x08000000);
-        }
+        let mut c = tools::github_cli();
         c.current_dir(p).env("GH_PROMPT_DISABLED", "1");
+        askpass::configure(&mut c);
         c
     } else {
-        git(p)
+        let mut c = git(p);
+        askpass::configure_git(&mut c);
+        c
     };
-    askpass::configure(&mut cmd);
     let o = cmd
         .env("GIT_EDITOR", "true")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(&args[1..])
         .output()
-        .map_err(|e| format!("{} · {e}", args[0]))?;
+        .map_err(|e| {
+            if args[0] == "gh" && e.kind() == std::io::ErrorKind::NotFound {
+                "GitHub CLI (gh) not found. Open Hosting → Accounts to install it or choose a saved account, then reload.".to_owned()
+            } else {
+                format!("{} · {e}", args[0])
+            }
+        })?;
     askpass::observe(&o.stderr);
     let msg = clean(&format!(
         "{}{}",
@@ -445,98 +445,65 @@ impl Dashboard {
         self.navigation(ctx, unlocked)
     }
     pub fn filters(&mut self, ui: &mut egui::Ui, visible: &mut Vec<PathBuf>) {
+        self.retain_scope(visible);
         let prefs = &mut self.settings.prefs;
         let mut dirty = false;
-        ui.horizontal_wrapped(|ui| {
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut prefs.query)
-                    .hint_text("Search repositories or branches")
-                    .desired_width(200.)
-                    .margin(egui::Margin::symmetric(9, 6)),
-            );
-            if self.nav.focus {
-                search.request_focus();
-                self.nav.focus = false
-            }
-            dirty |= search.changed();
-            if (!prefs.query.is_empty() && ui.small_button("Clear search").clicked())
-                || (search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
-            {
-                prefs.query.clear();
-                dirty = true
-            }
-            let filter = if prefs.filter.is_empty() {
-                "All"
-            } else {
-                prefs.filter.as_str()
-            }
-            .to_owned();
-            egui::ComboBox::from_id_salt("repo filter")
-                .selected_text(format!("Status · {filter}"))
-                .show_ui(ui, |ui| {
-                    for label in [
-                        "All",
-                        "Favorites",
-                        "Modified",
-                        "Clean",
-                        "Ahead",
-                        "Behind",
-                        "Diverged",
-                        "Conflicts",
-                        "No upstream",
-                        "Failed",
-                    ] {
-                        let count = visible
-                            .iter()
-                            .filter(|p| {
-                                matches_filter(
-                                    label,
-                                    self.details.get(*p).and_then(|r| r.as_ref().ok()),
-                                    prefs.favorites.contains(*p),
-                                    self.results.get(*p).is_some_and(|r| !r.0),
-                                )
-                            })
-                            .count();
-                        if ui
-                            .selectable_label(filter == label, format!("{label}  {count}"))
-                            .clicked()
-                        {
-                            prefs.filter = label.into();
-                            dirty = true
-                        }
-                    }
-                });
-            ui.checkbox(&mut self.nav.selected_only, "Checked only");
-            if (!prefs.query.is_empty() || filter != "All" || self.nav.selected_only)
-                && ui.small_button("Reset filters").clicked()
-            {
-                prefs.query.clear();
-                prefs.filter.clear();
-                self.nav.selected_only = false;
-                dirty = true
-            }
-        });
-        if self.nav.selected_only {
-            visible.retain(|p| self.settings.selected.contains(p))
+        let filter = if prefs.filter.is_empty() {
+            "All"
+        } else {
+            prefs.filter.as_str()
         }
-        if !self.editing {
-            let query = prefs.query.to_lowercase();
-            let terms: Vec<_> = query.split_whitespace().collect();
-            visible.retain(|p| {
-                let info = self.details.get(p).and_then(|r| r.as_ref().ok());
-                matches_filter(
-                    &prefs.filter,
-                    info,
-                    prefs.favorites.contains(p),
-                    self.results.get(p).is_some_and(|r| !r.0),
-                ) && (terms.is_empty() || {
-                    let path = p.to_string_lossy().to_lowercase();
-                    let branch = info.map(|i| i.branch.to_lowercase()).unwrap_or_default();
-                    terms
+        .to_owned();
+        egui::ComboBox::from_id_salt("repo filter")
+            .selected_text(format!("Status · {filter}"))
+            .show_ui(ui, |ui| {
+                for label in [
+                    "All",
+                    "Favorites",
+                    "Modified",
+                    "Clean",
+                    "Ahead",
+                    "Behind",
+                    "Diverged",
+                    "Conflicts",
+                    "No upstream",
+                    "Failed",
+                ] {
+                    let count = visible
                         .iter()
-                        .all(|term| path.contains(term) || branch.contains(term))
-                })
+                        .filter(|p| {
+                            matches_filter(
+                                label,
+                                self.details.get(*p).and_then(|r| r.as_ref().ok()),
+                                prefs.favorites.contains(*p),
+                                self.results.get(*p).is_some_and(|r| !r.0),
+                            )
+                        })
+                        .count();
+                    if ui
+                        .selectable_label(filter == label, format!("{label}  {count}"))
+                        .clicked()
+                    {
+                        prefs.filter = label.into();
+                        dirty = true
+                    }
+                }
             });
+        ui.checkbox(&mut self.nav.selected_only, "Checked only");
+        if (!prefs.query.is_empty() || filter != "All" || self.nav.selected_only)
+            && ui.small_button("Reset filters").clicked()
+        {
+            prefs.query.clear();
+            prefs.filter.clear();
+            self.nav.selected_only = false;
+            dirty = true
+        }
+        if dirty {
+            self.persist()
+        }
+        self.filter_paths(visible);
+        let prefs = &self.settings.prefs;
+        if !self.editing {
             let l = &prefs.options.layout;
             match l.sort.as_str() {
                 "Path" => visible.sort(),
@@ -569,8 +536,35 @@ impl Dashboard {
                 visible.reverse()
             }
         }
-        if dirty {
-            self.persist()
+    }
+    pub fn retain_scope(&self, visible: &mut Vec<PathBuf>) {
+        if let Some(i) = self.category.filter(|_| !self.editing) {
+            visible.retain(|p| self.settings.categories[i].includes(p));
+        }
+    }
+    pub fn filter_paths(&self, visible: &mut Vec<PathBuf>) {
+        let prefs = &self.settings.prefs;
+        if self.nav.selected_only {
+            visible.retain(|p| self.settings.selected.contains(p))
+        }
+        if !self.editing {
+            let query = prefs.query.to_lowercase();
+            let terms: Vec<_> = query.split_whitespace().collect();
+            visible.retain(|p| {
+                let info = self.details.get(p).and_then(|r| r.as_ref().ok());
+                matches_filter(
+                    &prefs.filter,
+                    info,
+                    prefs.favorites.contains(p),
+                    self.results.get(p).is_some_and(|r| !r.0),
+                ) && (terms.is_empty() || {
+                    let path = p.to_string_lossy().to_lowercase();
+                    let branch = info.map(|i| i.branch.to_lowercase()).unwrap_or_default();
+                    terms
+                        .iter()
+                        .all(|term| path.contains(term) || branch.contains(term))
+                })
+            });
         }
     }
     fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -669,23 +663,8 @@ impl Dashboard {
                                             "Schedules" => self.scheduled_ui(ui),
                                             "Appearance" => {
                                                 let mut dirty = false;
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.strong("Theme");
-                                                    dirty |= ui
-                                                        .selectable_value(
-                                                            &mut self.settings.prefs.light,
-                                                            false,
-                                                            "Dark",
-                                                        )
-                                                        .changed();
-                                                    dirty |= ui
-                                                        .selectable_value(
-                                                            &mut self.settings.prefs.light,
-                                                            true,
-                                                            "Light",
-                                                        )
-                                                        .changed();
-                                                });
+                                                self.theme_controls(ui);
+                                                ui.separator();
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.strong("Default diff");
                                                     dirty |= ui
@@ -742,9 +721,6 @@ impl Dashboard {
             ui.horizontal(|ui| {
                 if ui.button("Remove").clicked() {
                     keep = false;
-                    for category in &mut self.settings.categories {
-                        category.folders.remove(p);
-                    }
                     dirty = true
                 }
                 ui.monospace(p.display().to_string());
@@ -795,6 +771,7 @@ impl Dashboard {
                 {
                     Some(settings) => {
                         self.settings = settings;
+                        self.theme_editor = Default::default();
                         self.settings.prefs.ai = Default::default();
                         self.providers = Default::default();
                         self.assistant = Default::default();
@@ -2040,7 +2017,7 @@ mod tests {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let mut visible = vec![api.clone(), web.clone()];
-                        app.filters(ui, &mut visible);
+                        ui.horizontal_wrapped(|ui| app.filters(ui, &mut visible));
                         assert_eq!(visible, expected);
                         assert!(ui.min_rect().width() <= ui.max_rect().width() + 1.);
                     });
@@ -2199,7 +2176,7 @@ impl Desk {
 
 fn matches_setting(key: &str, label: &str, help: &str, query: &str) -> bool {
     let keywords=match key {
-        "Appearance"=>"dark light theme compact recent tabs categories order sort font size zoom split single pane unified sidebar",
+        "Appearance"=>"dark light theme colors custom import export palette compact recent tabs categories order sort font size zoom split single pane unified sidebar",
         "Desktop"=>"hide login launch start minimize icon",
         "Automation"=>"remote minutes interval concurrent focus performance refresh polling scheduled pull status checks workers",
         "AI"=>"advanced ollama llm assistant inference prompt",

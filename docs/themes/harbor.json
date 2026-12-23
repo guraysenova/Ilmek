@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "name": "Harbor",
+  "palette": {
+    "background": [15, 31, 44],
+    "surface": [23, 44, 60],
+    "controls": [35, 63, 80],
+    "text": [224, 239, 242],
+    "accent": [255, 182, 122],
+    "selection": [45, 79, 94]
+  }
+}

@@ -2,6 +2,10 @@
 
 Open **Hosting → Accounts → Add account**. Choose the host, give the profile a unique name such as Work or Personal, and complete the fields for that host. Use **Save & browse** to load repositories. For GitHub CLI, use the existing sign-in panel under Accounts.
 
+If the GitHub browser reports that `gh` is missing, install [GitHub CLI](https://cli.github.com/) and use **Hosting → Accounts → Browser sign-in**, or select a saved GitHub account. Local folder scans only require Git.
+
+For a custom installation, set `ILMEK_GH_PATH` to the absolute path of the executable, for example `D:\Tools\GitHub CLI\gh.exe`, and restart Ilmek. Windows checks that path, your home directory’s `.local/bin`, directories on PATH, then Program Files. GitHub Desktop alone doesn't supply the required CLI.
+
 ![Hosting accounts with an example self-hosted GitLab profile and a generic Git collection](images/accounts.png)
 
 ## Connection options

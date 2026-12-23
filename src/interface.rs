@@ -7,6 +7,7 @@ pub struct Navigation {
     pub category_name: String,
     pub member_query: String,
     pub members_only: bool,
+    pub show_ignored: bool,
     pub anchor: Option<PathBuf>,
     pub selected_only: bool,
     pub help: bool,
@@ -26,20 +27,12 @@ pub fn configure_fonts(ctx: &egui::Context) {
 }
 
 pub fn accent(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode {
-        GREEN
-    } else {
-        Color32::from_rgb(0, 104, 83)
-    }
+    ui.visuals().hyperlink_color
 }
 pub fn tab(ui: &mut Ui, active: bool, name: impl Into<String>) -> egui::Response {
     let mut label = RichText::new(name.into()).strong();
     if active {
-        label = label.color(if ui.visuals().dark_mode {
-            Color32::from_rgb(10, 34, 36)
-        } else {
-            Color32::WHITE
-        });
+        label = label.color(themes::on_accent(accent(ui)));
     }
     let button = Button::new(label)
         .min_size(egui::vec2(68., 32.))
@@ -67,9 +60,9 @@ pub fn primary(ui: &mut Ui, label: impl Into<String>) -> egui::Response {
         Button::new(
             RichText::new(label.into())
                 .strong()
-                .color(Color32::from_rgb(10, 34, 36)),
+                .color(themes::on_accent(accent(ui))),
         )
-        .fill(GREEN),
+        .fill(accent(ui)),
     )
 }
 fn select_range(
@@ -112,39 +105,6 @@ fn compact_label(ui: &mut Ui, width: f32, text: &str, color: Color32) {
 impl Dashboard {
     pub fn navigation(&mut self, ctx: &egui::Context, unlocked: bool) {
         let home = self.desk.page.is_empty();
-        let dark = ctx.style().visuals.dark_mode;
-        let panel = if dark {
-            Color32::from_rgb(22, 29, 40)
-        } else {
-            Color32::from_rgb(247, 249, 252)
-        };
-        if ctx.style().visuals.panel_fill != panel {
-            ctx.style_mut(|s| {
-                s.visuals.panel_fill = panel;
-                s.visuals.window_fill = panel;
-                s.visuals.faint_bg_color = if dark {
-                    Color32::from_rgb(29, 38, 52)
-                } else {
-                    Color32::from_rgb(235, 240, 247)
-                };
-                s.visuals.widgets.inactive.bg_fill = if dark {
-                    Color32::from_rgb(44, 57, 75)
-                } else {
-                    Color32::from_rgb(225, 233, 243)
-                };
-                s.visuals.widgets.inactive.weak_bg_fill = s.visuals.widgets.inactive.bg_fill;
-                s.visuals.override_text_color = Some(if dark {
-                    Color32::from_rgb(220, 229, 242)
-                } else {
-                    Color32::from_rgb(28, 44, 66)
-                });
-                s.spacing.button_padding = egui::vec2(9., 5.);
-                s.text_styles
-                    .insert(egui::TextStyle::Body, egui::FontId::proportional(14.));
-                s.text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
-            });
-        }
         let back = unlocked
             && !home
             && !ctx.wants_keyboard_input()
@@ -160,7 +120,7 @@ impl Dashboard {
             self.nav.focus = true
         }
         if unlocked && home && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::R)) {
-            self.refresh(true)
+            self.scan_view(true)
         }
         if unlocked && !home && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             self.nav.focus_actions = true
@@ -169,10 +129,11 @@ impl Dashboard {
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.panel_fill)
-                    .inner_margin(12),
+                    .inner_margin(egui::Margin::symmetric(10, 8)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().button_padding = egui::vec2(10., 6.);
+                ui.spacing_mut().button_padding = egui::vec2(8., 6.);
+                ui.spacing_mut().item_spacing.x = 5.;
                 ui.horizontal_wrapped(|ui| {
                     let id = egui::Id::new("ilmek-brand");
                     let mark = ui
@@ -190,7 +151,9 @@ impl Dashboard {
                             texture
                         });
                     ui.image((mark.id(), egui::vec2(26., 26.)));
-                    ui.label(RichText::new("Ilmek").strong().size(18.).color(accent(ui)));
+                    if !home || ui.available_width() > 650. {
+                        ui.label(RichText::new("Ilmek").strong().size(18.).color(accent(ui)));
+                    }
                     ui.separator();
                     ui.add_enabled_ui(unlocked && self.rx.is_none(), |ui| {
                         if !home
@@ -201,78 +164,99 @@ impl Dashboard {
                         {
                             self.desk = Default::default()
                         }
-                        if ui.button("+ Clone / New").clicked() {
-                            self.open_desk(vec![], "Clone / Init")
-                        }
-                        if ui
-                            .button("Settings")
-                            .on_hover_text("Settings · Ctrl / Cmd ,")
-                            .clicked()
-                        {
-                            self.nav.settings_query.clear();
-                            self.open_desk(vec![], "Workspace")
-                        }
-                        for (name, pages) in [
-                            ("Hosting", &["GitHub browser", "Accounts"][..]),
-                            ("Manage", &["Activity", "Schedules"][..]),
-                        ] {
-                            ui.menu_button(name, |ui| {
-                                for page in pages {
-                                    let label = match *page {
-                                        "Schedules" => "Workflows",
-                                        "GitHub browser" => "Browse & clone",
-                                        other => other,
-                                    };
-                                    if ui.button(label).clicked() {
-                                        self.nav.settings_query.clear();
-                                        self.open_desk(vec![], page);
-                                        ui.close_menu()
-                                    }
+                        let mut app_menu = |ui: &mut Ui| {
+                            if ui.button("+ Clone / New").clicked() {
+                                if home {
+                                    ui.close_menu();
                                 }
-                                if name == "Manage" {
-                                    ui.separator();
-                                    if ui.button("Keyboard shortcuts").clicked() {
-                                        self.nav.help = true;
-                                        ui.close_menu()
-                                    }
-                                    ui.separator();
-                                    if ui.button("Quit Ilmek").clicked() {
-                                        self.studio.quit = true;
-                                        ui.close_menu();
-                                        ui.ctx().request_repaint();
-                                    }
+                                self.open_desk(vec![], "Clone / Init")
+                            }
+                            if ui
+                                .button("Settings")
+                                .on_hover_text("Settings · Ctrl / Cmd ,")
+                                .clicked()
+                            {
+                                if home {
+                                    ui.close_menu();
                                 }
-                            });
-                        }
-                        if !self.settings.prefs.options.layout.no_tabs
-                            && !self.settings.prefs.tabs.is_empty()
-                        {
-                            ui.menu_button("Recent", |ui| {
-                                for p in self.settings.prefs.tabs.clone().into_iter().rev() {
-                                    if !self.repos.contains(&p) {
-                                        continue;
+                                self.nav.settings_query.clear();
+                                self.open_desk(vec![], "Workspace")
+                            }
+                            for (name, pages) in [
+                                ("Hosting", &["GitHub browser", "Accounts"][..]),
+                                ("Manage", &["Activity", "Schedules"][..]),
+                            ] {
+                                ui.menu_button(name, |ui| {
+                                    for page in pages {
+                                        let label = match *page {
+                                            "Schedules" => "Workflows",
+                                            "GitHub browser" => "Browse & clone",
+                                            other => other,
+                                        };
+                                        if ui.button(label).clicked() {
+                                            self.nav.settings_query.clear();
+                                            self.open_desk(vec![], page);
+                                            ui.close_menu()
+                                        }
                                     }
-                                    if ui
-                                        .button(p.file_name().unwrap_or_default().to_string_lossy())
-                                        .on_hover_text(p.display().to_string())
-                                        .clicked()
-                                    {
-                                        self.open_desk(vec![p], "Changes");
-                                        ui.close_menu()
+                                    if name == "Manage" {
+                                        ui.separator();
+                                        if ui.button("Keyboard shortcuts").clicked() {
+                                            self.nav.help = true;
+                                            ui.close_menu()
+                                        }
+                                        ui.separator();
+                                        if ui.button("Quit Ilmek").clicked() {
+                                            self.studio.quit = true;
+                                            ui.close_menu();
+                                            ui.ctx().request_repaint();
+                                        }
                                     }
-                                }
-                            });
-                        }
-                        let due = self
-                            .settings
-                            .prefs
-                            .options
-                            .schedules
-                            .iter()
-                            .filter(|s| s.waiting)
-                            .count();
-                        if due > 0 && ui.button(format!("{due} due")).clicked() {
-                            self.open_desk(vec![], "Automation")
+                                });
+                            }
+                            if !self.settings.prefs.options.layout.no_tabs
+                                && !self.settings.prefs.tabs.is_empty()
+                            {
+                                ui.menu_button("Recent", |ui| {
+                                    for p in self.settings.prefs.tabs.clone().into_iter().rev() {
+                                        if !self.repos.contains(&p) {
+                                            continue;
+                                        }
+                                        if ui
+                                            .button(
+                                                p.file_name().unwrap_or_default().to_string_lossy(),
+                                            )
+                                            .on_hover_text(p.display().to_string())
+                                            .clicked()
+                                        {
+                                            self.open_desk(vec![p], "Changes");
+                                            ui.close_menu()
+                                        }
+                                    }
+                                });
+                            }
+                            let due = self
+                                .settings
+                                .prefs
+                                .options
+                                .schedules
+                                .iter()
+                                .filter(|s| s.waiting)
+                                .count();
+                            if due > 0 && ui.button(format!("{due} due")).clicked() {
+                                self.open_desk(vec![], "Automation")
+                            }
+                        };
+                        if home {
+                            ui.menu_button("Menu", &mut app_menu);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.repository_toolbar(ui);
+                                },
+                            );
+                        } else {
+                            app_menu(ui);
                         }
                     });
                 });
@@ -332,38 +316,36 @@ impl Dashboard {
             });
     }
     pub fn batch_bar(&mut self, ui: &mut Ui, visible: &[PathBuf], chosen: &[PathBuf]) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{} shown", visible.len()));
-            ui.colored_label(accent(ui), format!("{} checked", chosen.len()));
-            let outside = self
-                .repos
-                .iter()
-                .filter(|p| self.settings.selected.contains(*p))
-                .count()
-                .saturating_sub(chosen.len());
-            if outside > 0 {
-                ui.weak(format!("+ {outside} hidden"))
-                    .on_hover_text("Hidden checks are preserved and excluded from these actions");
-            }
-            if !chosen.is_empty() {
-                ui.menu_button("Categories…", |ui| self.category_menu(ui, chosen));
-            }
-            ui.menu_button("Selection", |ui| {
-                for label in ["Check all", "Clear", "Invert"] {
-                    if ui.small_button(label).clicked() {
-                        for p in visible {
-                            let set = &mut self.settings.selected;
-                            if label == "Check all" || label == "Invert" && !set.contains(p) {
-                                set.insert(p.clone());
-                            } else {
-                                set.remove(p);
-                            }
+        ui.strong(format!("{} shown", visible.len()));
+        ui.colored_label(accent(ui), format!("{} checked", chosen.len()));
+        let outside = self
+            .repos
+            .iter()
+            .filter(|p| self.settings.selected.contains(*p))
+            .count()
+            .saturating_sub(chosen.len());
+        if outside > 0 {
+            ui.weak(format!("+ {outside} hidden"))
+                .on_hover_text("Hidden checks are preserved and excluded from these actions");
+        }
+        if !chosen.is_empty() {
+            ui.menu_button("Categories…", |ui| self.category_menu(ui, chosen));
+        }
+        ui.menu_button("Selection", |ui| {
+            for label in ["Check all", "Clear", "Invert"] {
+                if ui.small_button(label).clicked() {
+                    for p in visible {
+                        let set = &mut self.settings.selected;
+                        if label == "Check all" || label == "Invert" && !set.contains(p) {
+                            set.insert(p.clone());
+                        } else {
+                            set.remove(p);
                         }
-                        self.persist();
-                        ui.close_menu();
                     }
+                    self.persist();
+                    ui.close_menu();
                 }
-            });
+            }
         });
         if visible.is_empty() {
             return;
@@ -373,60 +355,58 @@ impl Dashboard {
             self.open_desk(chosen.to_vec(), "Changes");
             self.nav.focus_actions = true
         }
-        ui.horizontal_wrapped(|ui| {
-            if !chosen.is_empty() {
-                if ui
-                    .button(format!("Pull checked ({})", chosen.len()))
-                    .clicked()
-                {
-                    self.start(chosen.to_vec(), false)
-                }
-                if primary(ui, format!("Push checked ({})", chosen.len()))
-                    .on_hover_text("Preview outgoing commits and proposed new commits")
-                    .clicked()
-                {
-                    self.review(chosen.to_vec())
+        if !chosen.is_empty() {
+            if ui
+                .button(format!("Pull checked ({})", chosen.len()))
+                .clicked()
+            {
+                self.start(chosen.to_vec(), false)
+            }
+            if primary(ui, format!("Push checked ({})", chosen.len()))
+                .on_hover_text("Preview outgoing commits and proposed new commits")
+                .clicked()
+            {
+                self.review(chosen.to_vec())
+            }
+        }
+        ui.menu_button(format!("All shown ({})", visible.len()), |ui| {
+            for label in [
+                "Pull all",
+                "Push all",
+                "Commit all",
+                "Commit & push all",
+                "New branch",
+                "Switch branch",
+                "Stash changes",
+                "More actions",
+            ] {
+                if ui.button(label).clicked() {
+                    match label {
+                        "Pull all" => self.start(visible.to_vec(), false),
+                        "Push all" => self.review(visible.to_vec()),
+                        _ => self.quick(visible.to_vec(), label),
+                    }
+                    ui.close_menu()
                 }
             }
-            ui.menu_button(format!("All shown ({})", visible.len()), |ui| {
-                for label in [
-                    "Pull all",
-                    "Push all",
-                    "Commit all",
-                    "Commit & push all",
-                    "New branch",
-                    "Switch branch",
-                    "Stash changes",
-                    "More actions",
-                ] {
-                    if ui.button(label).clicked() {
-                        match label {
-                            "Pull all" => self.start(visible.to_vec(), false),
-                            "Push all" => self.review(visible.to_vec()),
-                            _ => self.quick(visible.to_vec(), label),
-                        }
-                        ui.close_menu()
-                    }
+        });
+        if chosen.is_empty() {
+            return;
+        }
+        ui.menu_button("Actions · checked", |ui| {
+            for label in [
+                "Commit all",
+                "Commit & push all",
+                "New branch",
+                "Switch branch",
+                "Stash changes",
+                "More actions",
+            ] {
+                if ui.button(label).clicked() {
+                    self.quick(chosen.to_vec(), label);
+                    ui.close_menu()
                 }
-            });
-            if chosen.is_empty() {
-                return;
             }
-            ui.menu_button("Actions · checked", |ui| {
-                for label in [
-                    "Commit all",
-                    "Commit & push all",
-                    "New branch",
-                    "Switch branch",
-                    "Stash changes",
-                    "More actions",
-                ] {
-                    if ui.button(label).clicked() {
-                        self.quick(chosen.to_vec(), label);
-                        ui.close_menu()
-                    }
-                }
-            });
         });
     }
     fn quick(&mut self, paths: Vec<PathBuf>, label: &str) {
@@ -558,14 +538,14 @@ impl Dashboard {
                         self.nav.member_query.clear();
                         self.nav.members_only = false;
                     }
-                } else if self.settings.root.is_none() {
+                } else if self.category.is_none() && self.settings.root.is_none() {
                     ui.heading("Add your projects");
                     ui.label(
                         "Choose or drop a parent folder to find Git repositories in all of its subfolders.",
                     );
-                } else if self.repos.is_empty() {
+                } else if self.category.is_none() && self.repos.is_empty() {
                     ui.heading("No saved repositories");
-                    ui.label("Choose Rescan folders to discover repositories, or use Clone / New.");
+                    ui.label("Choose Scan to discover repositories, or use Menu → Clone / New.");
                 } else {
                     ui.heading("No matching repositories");
                     if ui.button("Reset search and filters").clicked() {
@@ -769,11 +749,7 @@ impl Dashboard {
                                         match self.details.get(p) {
                                             Some(Ok(info)) => {
                                                 compact_label(ui, 112., &info.branch, accent(ui));
-                                                let warn = if ui.visuals().dark_mode {
-                                                    Color32::from_rgb(246, 188, 105)
-                                                } else {
-                                                    Color32::from_rgb(157, 74, 14)
-                                                };
+                                                let warn = ui.visuals().warn_fg_color;
                                                 let muted = ui.visuals().text_color();
                                                 compact_label(
                                                     ui,
@@ -908,7 +884,14 @@ mod tests {
 
 #[test]
 fn narrow_and_wide_lists_fit() {
-    for (width, editing) in [(470., false), (920., false), (470., true), (920., true)] {
+    for (width, editing, category) in [
+        (470., false, false),
+        (920., false, false),
+        (470., false, true),
+        (920., false, true),
+        (470., true, true),
+        (920., true, true),
+    ] {
         let ctx = egui::Context::default();
         let mut app = Dashboard::default();
         let root = PathBuf::from("/sample");
@@ -918,12 +901,13 @@ fn narrow_and_wide_lists_fit() {
         } else {
             egui::Visuals::dark()
         });
-        if editing {
+        if category {
             app.category = Some(0);
-            app.editing = true;
+            app.editing = editing;
             app.settings.categories.push(Category {
                 name: "Work".into(),
                 folders: BTreeSet::from([p.clone()]),
+                members: BTreeSet::from([p.clone()]),
                 ..Default::default()
             });
         }
@@ -944,7 +928,7 @@ fn narrow_and_wide_lists_fit() {
             )),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        let frame = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 app.panel(ui, true, &mut vec![p.clone()]);
                 assert!(
@@ -954,6 +938,7 @@ fn narrow_and_wide_lists_fit() {
                 );
             });
         });
+        assert!(!frame.shapes.is_empty());
     }
 }
 
@@ -963,7 +948,7 @@ fn interface_symbols_have_glyphs() {
     configure_fonts(&ctx);
     let _ = ctx.run(Default::default(), |ctx| {
         let missing: String = ctx.fonts(|fonts| {
-            "·…→•⌘▼×−★☆↑↓↗‹"
+            "·…→•⌘▼×−★☆↑↓↗‹🗋🔍↻⛶🗀"
                 .chars()
                 .filter(|&c| !fonts.has_glyph(&egui::FontId::proportional(14.), c))
                 .collect()
