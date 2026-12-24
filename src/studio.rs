@@ -33,6 +33,23 @@ pub struct Schedule {
     pub waiting: bool,
 }
 impl Schedule {
+    fn timing(&self) -> String {
+        if self.every > 0 {
+            return format!("Every {} min", self.every);
+        }
+        let days = match self.days {
+            [true, true, true, true, true, false, false] => "Mon – Fri".to_owned(),
+            [true, true, true, true, true, true, true] => "Daily".to_owned(),
+            _ => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+                .into_iter()
+                .zip(self.days)
+                .filter_map(|(day, on)| on.then_some(day))
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        format!("{days} · {:02}:{:02}", self.hour, self.minute)
+    }
+
     fn due(&self, now: chrono::DateTime<Local>) -> bool {
         if !self.enabled || self.waiting || self.last >= now.timestamp() {
             return false;
@@ -83,6 +100,8 @@ pub struct Options {
 pub struct State {
     layout_name: String,
     draft: Schedule,
+    saved_tab: bool,
+    schedule_details: Option<usize>,
     pub tray: Option<crate::tray::Native>,
     pub tray_labels: Vec<String>,
     pub quit: bool,
@@ -222,25 +241,66 @@ impl Dashboard {
                 "Open a repository, choose a Git action and save it under Saved workflows. Then check the repositories to schedule and return here.");
             return;
         }
-        ui.weak(
-            "Schedules keep a copy of the selected paths and commands. Changes require review.",
-        );
+        let prefs = &mut self.settings.prefs;
+        let schedules = &mut prefs.options.schedules;
         let d = &mut self.studio.draft;
+        let saved = &mut self.studio.saved_tab;
+        let details = &mut self.studio.schedule_details;
         let mut dirty = false;
         let mut review = None;
-        let prefs = &mut self.settings.prefs;
-        ui.horizontal_wrapped(|ui| {
-            for (name, steps) in &prefs.recipes {
-                if ui.selectable_label(*name == d.name, name).clicked() {
-                    d.name = name.clone();
-                    d.template = steps.join(" ; ");
-                    d.values.clear();
-                    d.days = [true; 7];
-                    d.auto = false
+        let mut delete = None;
+        if d.template.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(saved, false, format!("Schedules  {}", schedules.len()));
+                ui.selectable_value(saved, true, "Saved workflows");
+                if !*saved && !prefs.recipes.is_empty() {
+                    let add =
+                        |ui: &mut egui::Ui| interface::primary(ui, "+ Schedule workflow").clicked();
+                    let clicked = if ui.available_width() > 190. {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add)
+                            .inner
+                    } else {
+                        add(ui)
+                    };
+                    if clicked {
+                        *saved = true;
+                    }
                 }
+            });
+            ui.separator();
+            if *saved {
+                if prefs.recipes.is_empty() {
+                    ui.weak("Save a Git action in a repository to add a workflow.");
+                }
+                for (name, steps) in &prefs.recipes {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(name);
+                        if ui.button("Schedule…").clicked() {
+                            *d = Schedule {
+                                name: name.clone(),
+                                template: steps.join(" ; "),
+                                days: [true; 7],
+                                ..Default::default()
+                            };
+                        }
+                    });
+                    ui.monospace(steps.join(" ; "));
+                    ui.separator();
+                }
+                return;
             }
-        });
+        }
         if !d.template.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(format!("Schedule · {}", d.name));
+                if ui.button("Cancel").clicked() {
+                    *d = Schedule::default();
+                }
+            });
+            if d.template.is_empty() {
+                return;
+            }
+            ui.weak("This schedule keeps a copy of the commands and checked repository paths.");
             ui.monospace(&d.template);
             for key in desk::fields(&d.template) {
                 ui.horizontal(|ui| {
@@ -288,65 +348,132 @@ impl Dashboard {
                 d.last = Local::now().timestamp();
                 d.enabled = true;
                 d.paths = selected;
-                prefs.options.schedules.push(d.clone());
-                dirty = true
+                schedules.push(d.clone());
+                *d = Schedule::default();
+                *saved = false;
+                dirty = true;
+            } else {
+                if selected.is_empty() {
+                    ui.weak("Check repositories in the repository list before scheduling.");
+                }
+                return;
             }
         }
-        let mut delete = None;
-        for (i, s) in prefs.options.schedules.iter_mut().enumerate() {
-            ui.push_id(i, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    dirty |= ui.checkbox(&mut s.enabled, &s.name).changed();
-                    ui.label(if s.every > 0 {
-                        format!("Every {} min", s.every)
-                    } else {
-                        format!(
-                            "{:02}:{:02}  {}",
-                            s.hour,
-                            s.minute,
-                            ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(i, v)| s.days[i].then_some(*v))
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        )
-                    });
-                    if ui
-                        .button(if s.waiting {
-                            "Review due workflow"
-                        } else {
-                            "Review now"
-                        })
-                        .clicked()
-                    {
-                        review = Some(i)
-                    }
-                    ui.menu_button("More", |ui| {
-                        if ui.button("Copy to editor").clicked() {
-                            *d = s.clone();
-                            d.waiting = false;
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete schedule").clicked() {
-                            delete = Some(i);
-                            ui.close_menu();
-                        }
-                    });
-                });
-                ui.collapsing(
-                    format!("{} repositories · {}", s.paths.len(), s.template),
+        if schedules.is_empty() {
+            ui.weak("No schedules yet. Choose a saved workflow to schedule it.");
+        } else {
+            let wide = ui.available_width() >= 660.;
+            let name_width = (ui.available_width() - 519.).max(135.);
+            let cell = |ui: &mut egui::Ui, w: f32, text: RichText| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 26.),
+                    egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        for p in &s.paths {
-                            ui.monospace(p.display().to_string());
-                        }
+                        ui.set_width(w);
+                        ui.add(egui::Label::new(text).truncate())
                     },
-                );
-            });
+                )
+                .inner
+            };
+            if wide {
+                ui.horizontal(|ui| {
+                    for (width, label) in [
+                        (name_width, "Workflow"),
+                        (166., "Schedule"),
+                        (94., "Repositories"),
+                        (65., "Status"),
+                    ] {
+                        cell(ui, width, RichText::new(label).weak());
+                    }
+                });
+            }
+            let mut order: Vec<_> = (0..schedules.len()).collect();
+            order.sort_by_key(|&i| !schedules[i].waiting);
+            for i in order {
+                let s = &mut schedules[i];
+                let when = s.timing();
+                ui.push_id(("schedule", i), |ui| {
+                    ui.separator();
+                    let status = if s.waiting {
+                        RichText::new("Due").color(ui.visuals().warn_fg_color)
+                    } else if s.enabled {
+                        RichText::new("Active").color(interface::accent(ui))
+                    } else {
+                        RichText::new("Paused").weak()
+                    };
+                    if !wide {
+                        ui.strong(&s.name);
+                        ui.label(format!("{when}  ·  {} repositories", s.paths.len()));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if wide {
+                            cell(ui, name_width, RichText::new(&s.name).strong())
+                                .on_hover_text(&s.name);
+                            cell(ui, 166., RichText::new(&when)).on_hover_text(&when);
+                            cell(ui, 94., RichText::new(s.paths.len().to_string()));
+                        }
+                        cell(ui, 65., status);
+                        let expanded = *details == Some(i);
+                        if s.waiting {
+                            if interface::primary(ui, "Review").clicked() {
+                                review = Some(i);
+                            }
+                        } else if ui
+                            .button(if expanded { "Hide" } else { "Details" })
+                            .clicked()
+                        {
+                            *details = if expanded { None } else { Some(i) };
+                        }
+                        ui.menu_button("•••", |ui| {
+                            if s.waiting
+                                && ui
+                                    .button(if expanded { "Hide details" } else { "Details" })
+                                    .clicked()
+                            {
+                                *details = if expanded { None } else { Some(i) };
+                                ui.close_menu();
+                            }
+                            if ui.button("Review now").clicked() {
+                                review = Some(i);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if s.enabled { "Pause" } else { "Resume" })
+                                .clicked()
+                            {
+                                s.enabled = !s.enabled;
+                                dirty = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Copy to editor").clicked() {
+                                *d = s.clone();
+                                d.waiting = false;
+                                ui.close_menu();
+                            }
+                            if ui.button("Delete schedule").clicked() {
+                                delete = Some(i);
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                    if *details == Some(i) {
+                        ui.monospace(&s.template);
+                        ui.weak(if s.auto && s.unattended() {
+                            "Runs automatically while open"
+                        } else {
+                            "Requires review"
+                        });
+                        for path in &s.paths {
+                            ui.monospace(path.display().to_string());
+                        }
+                    }
+                });
+            }
         }
         if let Some(i) = delete {
-            prefs.options.schedules.remove(i);
-            dirty = true
+            schedules.remove(i);
+            *details = None;
+            dirty = true;
         }
         if dirty {
             self.persist()
@@ -703,6 +830,18 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layouts_schedule_time() {
+        let mut s = Schedule {
+            days: [true, true, true, true, true, false, false],
+            hour: 8,
+            minute: 5,
+            ..Default::default()
+        };
+        assert_eq!(s.timing(), "Mon – Fri · 08:05");
+        s.every = 30;
+        assert_eq!(s.timing(), "Every 30 min");
+    }
     #[test]
     fn schedule_windows() {
         let now = Local::now();

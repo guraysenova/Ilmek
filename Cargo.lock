@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "ilmek"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cc",
  "chrono",
@@ -1724,6 +1724,7 @@ dependencies = [
  "trash",
  "tray-icon",
  "url",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

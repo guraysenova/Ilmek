@@ -19,7 +19,7 @@ def build(dest, base):
     base = base.rstrip("/") + "/"
     dest.mkdir(exist_ok=True, parents=True)
     meta = json.loads((ROOT / ".github/repository.json").read_text())
-    for asset in ("assets/ilmek.png", "docs/images/workspace.png"):
+    for asset in ("assets/ilmek.png", "assets/ilmek.svg", "docs/images/workspace.png"):
         shutil.copyfile(ROOT / asset, dest / Path(asset).name)
     data = {
         "@context": "https://schema.org", "@type": "SoftwareSourceCode",
@@ -29,6 +29,7 @@ def build(dest, base):
         "license": REPO + "/blob/main/LICENSE", "image": base + "workspace.png",
     }
     html = (ROOT / "site/index.html").read_text()
+    html = html.replace("{{LOOP}}", (ROOT / "assets/loop.svg").read_text().strip())
     for tag, value in {"BASE": base, "REPO": REPO, "DESCRIPTION": meta["description"]}.items():
         html = html.replace("{{" + tag + "}}", escape(value, quote=True))
     html = html.replace("{{JSON}}", json.dumps(data).replace("<", r"\u003c"))

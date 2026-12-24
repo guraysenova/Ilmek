@@ -1,15 +1,17 @@
 <p align="center">
-  <img src="assets/ilmek.png" alt="Ilmek" width="88" height="88">
+  <img src="assets/ilmek-512.png" alt="Ilmek Graphite Flare icon" width="96" height="96">
 </p>
 
-# Ilmek — a Git GUI for multiple repositories
+<h1 align="center">Ilmek — a Git GUI for multiple repositories</h1>
 
-[![Desktop builds](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml/badge.svg?branch=main)](https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml)
-[![Latest release](https://img.shields.io/github/v/release/guraysenova/Ilmek?label=latest%20release)](https://github.com/guraysenova/Ilmek/releases/latest)
-[![Release downloads](https://img.shields.io/github/downloads/guraysenova/Ilmek/total?label=downloads)](https://github.com/guraysenova/Ilmek/releases)
-[![License](https://img.shields.io/github/license/guraysenova/Ilmek)](LICENSE)
+<p align="center"><strong>Pull all your projects, push a selected few, and see what changed across your workspace.</strong></p>
 
-**Pull all your projects, push a selected few, and see what changed across your workspace.**
+<p align="center">
+  <a href="https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml"><img src="https://github.com/guraysenova/Ilmek/actions/workflows/desktop-build.yml/badge.svg?branch=main" alt="Desktop builds"></a>
+  <a href="https://github.com/guraysenova/Ilmek/releases/latest"><img src="https://img.shields.io/github/v/release/guraysenova/Ilmek?label=latest%20release" alt="Latest release"></a>
+  <a href="https://github.com/guraysenova/Ilmek/releases"><img src="https://img.shields.io/github/downloads/guraysenova/Ilmek/total?label=downloads" alt="Release downloads"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/guraysenova/Ilmek" alt="License"></a>
+</p>
 
 Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built with Rust and egui. Point it at a folder and it finds the Git repositories inside. See the current branch, changed files and incoming and outgoing commits for each project in one view.
 
@@ -17,13 +19,13 @@ Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built w
 
 ![Ilmek workspace with the shared toolbar, three sidebar categories and three of ten sample repositories checked for a batch action](docs/images/workspace.png)
 
-## New in v0.1.4
+## New in v0.1.5
 
-- **Scan one category.** Each category has its own folders and ignored paths. For example, Games and Tools can share a folder while only Games skips its archive. Workspace exclusions still apply everywhere.
-- **See more repositories at once.** The workspace and categories share one top bar. Open **Folders** to manage scan locations or **Commit message** to edit the current view’s defaults. Search by repository, path or branch.
-- **Choose what to sync.** **Scan** discovers repositories and fetches updates. **Fetch all** checks known repositories in the current view. **↓ Pull** and **↑ Commit & Push** follow your filters. Review the proposed commits before pushing.
-- **Make Ilmek your own.** Open **Menu → Settings → Appearance** to choose Dark, Light, Midnight, Forest, Plum or Sand. Customize six colors, preview the result and share themes as JSON. Try [Harbor](docs/themes/harbor.json) or import a compatible VS Code color theme.
-- **Reuse your GitHub CLI login.** For HTTPS operations on github.com, Ilmek can use your signed-in CLI account when existing Git credential helpers return no credentials. [Custom installations are supported](docs/providers.md).
+- **Inspect sprites in Changes and History.** Turn on **Pixel perfect** next to the zoom slider to keep edges sharp. The setting follows you between previews until you close Ilmek.
+- **Review past commits.** Select a commit in the graph, filter its files and expand a text or image comparison. The repository sidebar folds into a menu in narrow windows.
+- **Manage categories.** Scan folders directly into a category, choose which blocked repositories to trust and review the selection before confirming.
+- **Customize shortcuts.** Open Settings to rebind keys or review Activity. Account setup, cloning and workflow runs have updated layouts.
+- **Recognize Ilmek across themes.** The loop follows the theme in the app and on the website. Desktop packages use the new full-color icon.
 
 <details>
 <summary>See all six built-in themes in Appearance</summary>
@@ -41,7 +43,7 @@ Imagine a product split across a web app, an API, a mobile client and several sh
 | What you want to do | How to do it in Ilmek |
 | --- | --- |
 | Start the day up to date | Startup fetches saved repositories. **Fetch all** repeats the fetch without rescanning. **All shown → Pull all** fast-forwards the visible repositories. |
-| Work on one part of a product | Create a category such as Backend or Mobile. A repository can belong to several categories. Each category can have its own commit title and message. |
+| Work on one part of a product | Create a category such as Backend or Mobile. Use the sidebar settings cog to manage [members, scan folders, ignored paths and commit defaults](docs/user-guide.md#categories). |
 | Ship changes from a few repositories | Check the rows and use **Push checked**. Ilmek remembers selections between sessions. Hidden rows are excluded from list actions. |
 | Find work you missed | Filter by local changes, incoming commits, outgoing commits or conflicts. Click a tray count to open the matching list. |
 | Keep working without opening a window | Fetch, pull or push the entire workspace or a category from the system tray. A notification summarizes the results. |
@@ -56,13 +58,24 @@ In **Changes**, compare the working tree with the index or the index with the la
 
 ![Changes showing two staged files, three working-tree changes and selectable lines in a split diff](docs/images/changes.png)
 
-In **Sync**, choose **Fetch** to refresh the comparison. Here, four commits on `origin/main` are ready to pull and there is nothing to push.
+<details>
+<summary>Compare a sprite in Changes with Pixel perfect enabled</summary>
 
-![Sync comparing origin/main with main and offering a reviewed fast-forward pull](docs/images/sync.png)
+![Changes comparing a mint sprite in the index with an orange working copy](docs/images/sprite.png)
 
-In **Branches**, select a branch to see what a merge would bring into your current checkout. Review the commits and file summary before choosing a strategy. **History** lets you search messages and narrow the graph by author, date or branch.
+</details>
+
+In **Sync**, choose **Fetch** to refresh the comparison. Here, four incoming commits and two local commits have diverged. Review both sides before merging or rebasing.
+
+![Sync showing four incoming commits and two outgoing commits on diverged branches](docs/images/sync.png)
+
+In **Branches**, select a branch to see what a merge would bring into your current checkout. Review the commits and file summary before choosing a strategy.
 
 ![Branches comparing four incoming commits from feature/search with main before a merge](docs/images/branches.png)
+
+In **History**, search commit messages or filter the graph by author, date or branch. Select a commit and a changed file to compare text or sprites with the parent revision. **Expand preview** gives the comparison more room.
+
+![History comparing two versions of a transparent sprite beside the commit graph](docs/images/history.png)
 
 ## Current limitations
 
@@ -135,4 +148,4 @@ Ilmek is available under the [MIT License](LICENSE). The vendored eframe code re
 
 In Turkish, *ilmek* is a loop of yarn, the stitch you make when knitting. A single thread connects the stitches, but you can still pick out each one. That’s how we want a workspace to feel. You can see how your projects fit together and still choose exactly which repositories to pull or push.
 
-Our logo draws that connection with a single loop of thread between two Git nodes. [Vector icon](assets/ilmek.svg) · [High-resolution PNG](assets/ilmek-512.png)
+The Graphite Flare desktop icon connects two Git nodes with a single loop. Inside Ilmek, the loop follows your theme’s text color. The tray uses a monochrome version. [Themeable mark](assets/loop.svg) · [Vector icon](assets/ilmek.svg) · [High-resolution PNG](assets/ilmek-512.png)

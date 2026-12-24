@@ -76,6 +76,7 @@ pub struct Profiles {
 }
 #[derive(Default)]
 pub struct Session {
+    inspected: Option<usize>,
     keys: BTreeMap<String, String>,
     form: Option<Profile>,
     editing: Option<usize>,
@@ -694,6 +695,63 @@ impl Profiles {
         )
     }
 }
+fn account_row(
+    ui: &mut Ui,
+    name: &str,
+    host: &str,
+    active: bool,
+    selected: bool,
+) -> egui::Response {
+    let size = egui::vec2(ui.available_width(), 48.);
+    let response = ui.add_sized(size, egui::SelectableLabel::new(selected, ""));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name)
+    });
+    let rect = response.rect;
+    let avatar = egui::Rect::from_center_size(
+        rect.left_center() + egui::vec2(24., 0.),
+        egui::vec2(32., 32.),
+    );
+    let accent = interface::accent(ui);
+    ui.painter()
+        .rect_filled(avatar, 7, accent.linear_multiply(0.14));
+    let initials = if host == "github.com" {
+        "GH".to_owned()
+    } else {
+        name.chars().take(1).collect()
+    };
+    ui.painter().text(
+        avatar.center(),
+        egui::Align2::CENTER_CENTER,
+        initials,
+        egui::FontId::proportional(14.),
+        accent,
+    );
+    let mut text = rect.shrink2(egui::vec2(8., 4.));
+    text.min.x = avatar.right() + 10.;
+    let painter = ui.painter().with_clip_rect(text);
+    painter.text(
+        text.left_center() - egui::vec2(0., 9.),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().strong_text_color(),
+    );
+    let subtitle = if active {
+        format!("{host}  ·  Active")
+    } else {
+        host.to_owned()
+    };
+    painter.text(
+        text.left_center() + egui::vec2(0., 9.),
+        egui::Align2::LEFT_CENTER,
+        subtitle,
+        egui::TextStyle::Body.resolve(ui.style()),
+        ui.visuals().text_color(),
+    );
+    response.on_hover_text(name)
+}
+
 impl Dashboard {
     fn client(&self) -> Result<Client> {
         if let Some(p) = self.settings.prefs.providers.current() {
@@ -741,6 +799,7 @@ impl Dashboard {
                 }
             });
         if old != profiles.active {
+            self.providers.inspected = None;
             self.providers.clear_review();
             if self.desk.paths.is_empty() {
                 self.open_desk(vec![], "GitHub browser");
@@ -766,49 +825,132 @@ impl Dashboard {
             self.profile_form(ui);
             return;
         }
-        let profiles = &mut self.settings.prefs.providers;
+        let profiles = &self.settings.prefs.providers;
+        let mut selected = self.providers.inspected.unwrap_or(profiles.active);
+        if selected > profiles.accounts.len() {
+            selected = 0;
+        }
         let mut browse = None;
         let mut remove = None;
         ui.horizontal(|ui| {
             ui.heading("Accounts");
-            if interface::primary(ui, "Add account").clicked() {
-                self.providers.editing = None;
-                self.providers.form = Some(Profile {
-                    base: Github.default_url().into(),
-                    ..Default::default()
-                });
-                self.providers.error.clear();
-                self.providers.secret.clear();
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if interface::primary(ui, "+ Add account").clicked() {
+                    self.providers.editing = None;
+                    self.providers.form = Some(Profile {
+                        base: Github.default_url().into(),
+                        ..Default::default()
+                    });
+                    self.providers.error.clear();
+                    self.providers.secret.clear();
+                }
+            });
         });
-        ui.weak("API tokens stay in memory until you lock the account or quit. Git uses your SSH keys or credential helper.");
-        for (i, p) in profiles.accounts.iter().enumerate() {
-            let unlocked = p.kind == Generic || self.providers.keys.contains_key(&p.label);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.add_space(8.);
+        let width = ui.available_width();
+        let wide = width >= 690.;
+        let list_width = if wide {
+            (width * 0.32).min(310.)
+        } else {
+            width
+        };
+        let layout = if wide {
+            egui::Layout::left_to_right(egui::Align::Min)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
+            let profiles = &self.settings.prefs.providers;
+            ui.vertical(|ui| {
+                ui.set_width(list_width);
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .max_height(if wide { 384. } else { 164. })
+                            .show(ui, |ui| {
+                                for index in 0..=profiles.accounts.len() {
+                                    let (name, host) = if index == 0 {
+                                        ("GitHub CLI", "github.com")
+                                    } else {
+                                        let p = &profiles.accounts[index - 1];
+                                        (p.label.as_str(), p.kind.title())
+                                    };
+                                    if account_row(
+                                        ui,
+                                        name,
+                                        host,
+                                        index == profiles.active,
+                                        selected == index,
+                                    )
+                                    .clicked()
+                                    {
+                                        selected = index;
+                                        self.providers.inspected = Some(index);
+                                    }
+                                }
+                            });
+                    });
+            });
+            let profile = selected
+                .checked_sub(1)
+                .map(|i| profiles.accounts[i].clone());
+            ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(&p.label);
-                    ui.weak(p.kind.title());
-                    if profiles.active == i + 1 {
-                        ui.colored_label(interface::accent(ui), "Active");
-                    }
-                    if !p.workspace.is_empty() {
-                        ui.label(&p.workspace);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("•••", |ui| {
-                            if ui.button("Edit account").clicked() {
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let Some(p) = profile else {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.heading("GitHub CLI");
+                                if interface::primary(ui, "Browse").clicked() {
+                                    browse = Some(0);
+                                }
+                            });
+                            self.accounts(ui);
+                            return;
+                        };
+                        let i = selected - 1;
+                        let unlocked = self.providers.keys.contains_key(&p.label);
+                        let generic = p.kind == Generic;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.heading(&p.label);
+                            if generic {
+                                ui.weak("Git only");
+                            } else if unlocked {
+                                ui.colored_label(interface::accent(ui), "Unlocked");
+                            } else {
+                                ui.label("Locked");
+                            }
+                            if (generic || unlocked) && interface::primary(ui, "Browse").clicked() {
+                                browse = Some(selected);
+                            }
+                        });
+                        ui.weak(p.kind.title());
+                        for value in [&p.base, &p.workspace, &p.user] {
+                            if !value.is_empty() {
+                                ui.label(value);
+                            }
+                        }
+                        ui.add_space(6.);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if (!generic
+                                && !unlocked
+                                && interface::primary(ui, "Unlock…").clicked())
+                                || ui.button("Edit account").clicked()
+                            {
                                 self.providers.form = Some(p.clone());
                                 self.providers.editing = Some(i);
                                 self.providers.secret.clear();
                                 self.providers.error.clear();
-                                ui.close_menu();
                             }
-                            if unlocked && p.kind != Generic && ui.button("Lock account").clicked()
-                            {
+                            if unlocked && !generic && ui.button("Lock account").clicked() {
                                 self.providers.keys.remove(&p.label);
                                 self.providers.clear_review();
-                                ui.close_menu();
                             }
                             ui.menu_button("Remove…", |ui| {
                                 if ui.button("Remove account and keep local files").clicked() {
@@ -817,41 +959,20 @@ impl Dashboard {
                                 }
                             });
                         });
-                        if ui
-                            .button(if unlocked { "Browse" } else { "Unlock…" })
-                            .clicked()
-                        {
-                            if unlocked {
-                                browse = Some(i + 1)
-                            } else {
-                                self.providers.form = Some(p.clone());
-                                self.providers.editing = Some(i);
-                                self.providers.secret.clear();
-                                self.providers.error.clear();
-                            }
+                        ui.add_space(8.);
+                        if !generic {
+                            ui.weak(
+                                "API tokens stay in memory until you lock the account or quit.",
+                            );
                         }
+                        ui.weak("Git uses your SSH keys or credential helper.");
                     });
-                });
-                if !p.base.is_empty() {
-                    ui.small(&p.base);
-                }
             });
-        }
-        ui.horizontal(|ui| {
-            ui.strong("GitHub CLI");
-            if profiles.active == 0 {
-                ui.colored_label(interface::accent(ui), "Active");
-            }
-            if ui.button("Browse").clicked() {
-                browse = Some(0)
-            }
-        });
-        ui.collapsing("GitHub CLI sign-in and account switching", |ui| {
-            self.accounts(ui)
         });
         if let Some(i) = remove {
             let profiles = &mut self.settings.prefs.providers;
             let p = profiles.accounts.remove(i);
+            self.providers.inspected = None;
             self.providers.keys.remove(&p.label);
             if profiles.active == i + 1 {
                 profiles.active = 0
@@ -867,24 +988,13 @@ impl Dashboard {
             self.open_desk(vec![], "GitHub browser")
         }
     }
-    fn profile_form(&mut self, ui: &mut Ui) {
-        let s = &mut self.providers;
-        let p = s.form.as_mut().unwrap();
-        ui.heading(if s.editing.is_some() {
-            "Account settings"
-        } else {
-            "Add account"
-        });
-        ui.set_max_width(620.);
-        let old = p.kind;
-        egui::ComboBox::from_id_salt("provider-kind")
-            .selected_text(p.kind.title())
-            .width(225.)
-            .show_ui(ui, |ui| {
-                for k in KINDS {
-                    ui.selectable_value(&mut p.kind, k, k.title());
-                }
-            });
+    fn profile_fields(
+        ui: &mut Ui,
+        p: &mut Profile,
+        old: Kind,
+        secret: &mut String,
+        error: &mut String,
+    ) {
         if p.kind != old {
             *p = Profile {
                 kind: p.kind,
@@ -892,8 +1002,8 @@ impl Dashboard {
                 label: p.label.clone(),
                 ..Default::default()
             };
-            s.secret.clear();
-            s.error.clear();
+            secret.clear();
+            error.clear();
         }
         let field = |ui: &mut Ui, label: &str, value: &mut String, hint: &str| {
             ui.label(label);
@@ -937,26 +1047,92 @@ impl Dashboard {
             ui.checkbox(&mut p.ssh, "Prefer SSH for matching clone URLs")
                 .on_hover_text("Use HTTPS when the server does not supply a matching SSH URL.");
             ui.label(if p.kind == Bitbucket {
-                "Bitbucket API token"
+                "Bitbucket API token · Session only"
             } else {
-                "Personal access token"
+                "Personal access token · Session only"
             });
             ui.add(
-                egui::TextEdit::singleline(&mut s.secret)
+                egui::TextEdit::singleline(secret)
                     .password(true)
                     .desired_width(f32::INFINITY)
-                    .hint_text("Session only"),
+                    .hint_text("Enter token"),
             );
-            ui.small("Use a token with read access to repositories, pull requests and issues. Verify the server address before connecting.");
+            ui.weak("Use a token with read access to repositories, reviews and issues. Verify the server address before connecting.");
         }
-        if !s.error.is_empty() {
-            ui.colored_label(ui.visuals().error_fg_color, &s.error);
+        if !error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &*error);
         }
+    }
+    fn profile_form(&mut self, ui: &mut Ui) {
+        let s = &mut self.providers;
+        let p = s.form.as_mut().unwrap();
+        ui.heading(if s.editing.is_some() {
+            "Account settings"
+        } else {
+            "Add account"
+        });
         let mut save = false;
         let mut cancel = false;
-        ui.horizontal(|ui| {
-            save = interface::primary(ui, "Save & browse").clicked();
-            cancel = ui.button("Cancel").clicked();
+        let wide = ui.available_width() >= 675.;
+        let layout = if wide {
+            egui::Layout::left_to_right(egui::Align::Min)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        ui.add_space(5.);
+        ui.with_layout(layout, |ui| {
+            let old = p.kind;
+            if wide {
+                ui.vertical(|ui| {
+                    ui.set_width(212.);
+                    egui::Frame::group(ui.style())
+                        .fill(ui.visuals().faint_bg_color)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for kind in KINDS {
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 29.],
+                                        egui::SelectableLabel::new(kind == p.kind, kind.title()),
+                                    )
+                                    .clicked()
+                                {
+                                    p.kind = kind;
+                                }
+                            }
+                        });
+                });
+            } else {
+                egui::ComboBox::from_id_salt("provider-kind")
+                    .selected_text(p.kind.title())
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for k in KINDS {
+                            ui.selectable_value(&mut p.kind, k, k.title());
+                        }
+                    });
+            }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width().min(730.));
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().faint_bg_color)
+                    .inner_margin(16)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 7.;
+                        ui.heading(p.kind.title());
+                        Self::profile_fields(ui, p, old, &mut s.secret, &mut s.error);
+                        ui.separator();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), 28.),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                save = interface::primary(ui, "Save & browse").clicked();
+                                cancel = ui.button("Cancel").clicked();
+                            },
+                        );
+                    });
+            });
         });
         if save {
             if let Err(e) = p.validate() {
@@ -987,6 +1163,7 @@ impl Dashboard {
                 profiles.accounts.push(p.clone())
             }
             profiles.active = i + 1;
+            s.inspected = None;
             if p.kind != Generic {
                 s.keys.insert(p.label.clone(), s.secret.trim().into());
             }
@@ -1183,6 +1360,93 @@ impl Profile {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn layouts_account_fields_follow_provider() {
+        let ctx = egui::Context::default();
+        for width in [460., 920.] {
+            for (kind, label) in [
+                (Gitlab, "Server URL"),
+                (Generic, "Clone URLs · one per line"),
+                (Bitbucket, "Workspace slug"),
+            ] {
+                let mut app = Dashboard::default();
+                app.providers.form = Some(Profile {
+                    kind,
+                    ..Default::default()
+                });
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 800.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.profile_form(ui));
+                    },
+                );
+                assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label && t.pos.x+t.galley.size().x<=width)));
+            }
+        }
+    }
+    #[test]
+    fn account_inspection_keeps_active_profile() {
+        for (width, light) in [(460., true), (940., false)] {
+            let ctx = egui::Context::default();
+            if light {
+                ctx.set_visuals(egui::Visuals::light());
+            }
+            let mut app = Dashboard::default();
+            app.settings.prefs.providers.accounts.push(profile(Gitlab));
+            let mut render = |events| {
+                let frame = ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 700.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.provider_accounts(ui));
+                    },
+                );
+                frame
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => {
+                            Some((t.galley.text().to_string(), t.pos + t.galley.size() * 0.5))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            render(vec![]);
+            for (name, expected) in [("Personal", "Locked"), ("GitHub CLI", "Check accounts")] {
+                let rows = render(vec![]);
+                let pos = rows.iter().find(|(text, _)| text == name).unwrap().1;
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                render(vec![egui::Event::PointerMoved(pos), click(true)]);
+                render(vec![click(false)]);
+                let result = render(vec![]);
+                assert!(
+                    result
+                        .iter()
+                        .any(|(text, pos)| text == expected && pos.x < width),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(app.settings.prefs.providers.active, 0);
+        }
+    }
     fn profile(k: Kind) -> Profile {
         let mut p = Profile {
             kind: k,

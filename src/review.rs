@@ -340,6 +340,54 @@ fn code(ui: &mut Ui, line: String, kind: char, gutter: impl FnOnce(&mut Ui)) {
     );
 }
 
+// Dropping a selection drops its receiver, so late results cannot replace the current preview.
+pub enum HistoryLoad<T> {
+    Idle,
+    Reading(Receiver<Result<T, String>>),
+    Ready(Result<T, String>),
+}
+impl<T> Default for HistoryLoad<T> {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+impl<T: Send + 'static> HistoryLoad<T> {
+    pub fn get(
+        &mut self,
+        ui: &mut Ui,
+        start: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Option<&mut T> {
+        if matches!(self, Self::Idle) {
+            let (tx, rx) = channel();
+            *self = Self::Reading(rx);
+            let ctx = ui.ctx().clone();
+            thread::spawn(move || {
+                let _ = tx.send(start());
+                ctx.request_repaint();
+            });
+        }
+        if let Self::Reading(rx) = self {
+            match rx.try_recv() {
+                Ok(result) => *self = Self::Ready(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    return None;
+                }
+                Err(_) => *self = Self::Ready(Err("Could not load this revision.".into())),
+            }
+        }
+        match self {
+            Self::Ready(Ok(value)) => Some(value),
+            Self::Ready(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Change {
     status: char,
     old: String,
@@ -352,7 +400,8 @@ pub struct Commit {
     files: Vec<Change>,
     index: usize,
     filter: String,
-    preview: Option<Preview>,
+    preview: HistoryLoad<Preview>,
+    patch: HistoryLoad<String>,
     message: String,
 }
 impl Commit {
@@ -398,8 +447,11 @@ impl Commit {
             ..Default::default()
         })
     }
+    #[cfg(test)]
     fn preview(&self, p: &Path) -> Result<Preview, String> {
-        let f = &self.files[self.index];
+        Self::file_preview(p, &self.hash, &self.parent, &self.files[self.index])
+    }
+    fn file_preview(p: &Path, hash: &str, parent: &str, f: &Change) -> Result<Preview, String> {
         let mut args = vec![
             "--literal-pathspecs",
             "diff-tree",
@@ -412,10 +464,10 @@ impl Commit {
             "--no-textconv",
             "-M",
         ];
-        if !self.parent.is_empty() {
-            args.push(&self.parent);
+        if !parent.is_empty() {
+            args.push(parent);
         }
-        args.extend([&self.hash, "--", &f.old]);
+        args.extend([hash, "--", &f.old]);
         if f.path != f.old {
             args.push(&f.path);
         }
@@ -424,22 +476,24 @@ impl Commit {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let before = if f.status == 'A' || self.parent.is_empty() {
+        let before = if f.status == 'A' || parent.is_empty() {
             Source::Absent
         } else {
-            Source::Blob(format!("{}:{}", self.parent, f.old))
+            Source::Blob(format!("{}:{}", parent, f.old))
         };
         let after = if f.status == 'D' {
             Source::Absent
         } else {
-            Source::Blob(format!("{}:{}", self.hash, f.path))
+            Source::Blob(format!("{}:{}", hash, f.path))
         };
         Ok(Preview::new(text, false, [before, after]))
     }
-    pub fn show(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode) {
+    pub fn show(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, expanded: &mut bool) {
         ui.add(
             egui::Label::new(
-                RichText::new(self.message.lines().next().unwrap_or_default()).strong(),
+                RichText::new(self.message.lines().next().unwrap_or_default())
+                    .strong()
+                    .size(16.),
             )
             .truncate(),
         )
@@ -448,122 +502,130 @@ impl Commit {
             ui.weak("No file changes in this commit.");
             return;
         }
-        let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 18.).clamp(300., 950.);
-        let w = ui.available_width();
-        let left = (w * 0.28).clamp(175., 340.);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(left, h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(left);
-                    ui.strong(format!("Changed files · {}", self.files.len()));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text("Filter by path")
-                            .desired_width(left),
-                    );
-                    let query = self.filter.to_lowercase();
-                    let mut matched = false;
-                    ScrollArea::vertical()
-                        .id_salt("commit-files")
-                        .max_height(h - 55.)
-                        .show(ui, |ui| {
-                            for (i, f) in self.files.iter().enumerate() {
-                                if !query.is_empty()
-                                    && !f.path.to_lowercase().contains(&query)
-                                    && !f.old.to_lowercase().contains(&query)
-                                {
-                                    continue;
-                                }
-                                matched = true;
-                                let name = f.path.rsplit('/').next().unwrap_or_default();
-                                let desc = match f.status {
-                                    'A' => "Added",
-                                    'D' => "Deleted",
-                                    'R' => "Renamed",
-                                    'T' => "Type changed",
-                                    _ => "Modified",
-                                };
-                                let label = format!("{}   {name}", f.status);
-                                let tip = if f.old != f.path {
-                                    format!("{} → {}", f.old, f.path)
-                                } else {
-                                    f.path.clone()
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(label)
-                                            .selected(i == self.index)
-                                            .truncate()
-                                            .min_size(egui::vec2(ui.available_width(), 24.)),
-                                    )
-                                    .on_hover_text(&tip)
-                                    .clicked()
-                                {
-                                    self.index = i;
-                                    self.preview = None;
-                                }
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{desc}   {}",
-                                            f.path.rsplit_once('/').map_or("", |v| v.0)
-                                        ))
-                                        .weak()
-                                        .small(),
-                                    )
-                                    .truncate(),
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Changed files · {}", self.files.len()));
+            if !*expanded {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .desired_width(135.)
+                        .hint_text("Filter by path"),
+                );
+                if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
+                    self.filter.clear();
+                }
+            }
+            if ui
+                .button(if *expanded {
+                    "Show commits"
+                } else {
+                    "Expand preview"
+                })
+                .clicked()
+            {
+                *expanded = !*expanded;
+            }
+        });
+        if !*expanded {
+            let query = self.filter.to_lowercase();
+            let mut matched = false;
+            ScrollArea::vertical()
+                .id_salt(("commit-files", &self.hash))
+                .max_height(112.)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    for (i, f) in self.files.iter().enumerate() {
+                        if !query.is_empty()
+                            && !f.path.to_lowercase().contains(&query)
+                            && !f.old.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        matched = true;
+                        let desc = match f.status {
+                            'A' => "Added",
+                            'D' => "Deleted",
+                            'R' => "Renamed",
+                            'C' => "Copied",
+                            'T' => "Type changed",
+                            _ => "Modified",
+                        };
+                        let tip = if f.old != f.path {
+                            format!("{} → {}", f.old, f.path)
+                        } else {
+                            f.path.clone()
+                        };
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 97.).max(85.);
+                            let label = format!("{}   {}", f.status, f.path);
+                            let select = ui
+                                .add_sized(
+                                    [width, 26.],
+                                    egui::Button::new(label)
+                                        .selected(i == self.index)
+                                        .truncate(),
                                 )
-                                .on_hover_text(tip);
-                            }
-                            if !matched {
-                                ui.weak("No matching files");
+                                .on_hover_text(format!("{desc} · {tip}"))
+                                .clicked();
+                            if ui
+                                .small_button(if i == self.index {
+                                    "Viewing"
+                                } else {
+                                    "Preview"
+                                })
+                                .on_hover_text(desc)
+                                .clicked()
+                                || select
+                            {
+                                if self.index != i {
+                                    self.index = i;
+                                    self.preview = HistoryLoad::Idle;
+                                }
                             }
                         });
-                },
-            );
-            ui.separator();
-            let width = ui.available_width();
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.set_width(width);
-                    let f = &self.files[self.index];
-                    let name = if f.old != f.path {
-                        format!("{} → {}", f.old, f.path)
-                    } else {
-                        f.path.clone()
-                    };
-                    ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
-                        .on_hover_text(name);
-                    if self.preview.is_none() {
-                        match self.preview(p) {
-                            Ok(view) => self.preview = Some(view),
-                            Err(e) => {
-                                ui.weak(e);
-                                return;
-                            }
-                        }
                     }
-                    let before = if self.parent.is_empty() {
-                        "Empty tree".into()
-                    } else {
-                        format!("Parent · {}", &self.parent[..8])
-                    };
-                    let after = format!("Commit · {}", &self.hash[..8]);
-                    ui.push_id((&self.hash, self.index), |ui| {
-                        self.preview.as_mut().unwrap().draw(
-                            ui,
-                            p,
-                            mode,
-                            [&before, &after],
-                            h - 105.,
-                        )
-                    });
-                },
-            );
+                    if !matched {
+                        ui.weak("No matching files");
+                    }
+                });
+        }
+        ui.separator();
+        let f = &self.files[self.index];
+        let name = if f.old != f.path {
+            format!("{} → {}", f.old, f.path)
+        } else {
+            f.path.clone()
+        };
+        ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
+            .on_hover_text(name);
+        let before = if self.parent.is_empty() {
+            "Empty tree".into()
+        } else {
+            format!("Parent · {}", &self.parent[..8])
+        };
+        let after = format!("Commit · {}", &self.hash[..8]);
+        let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 155.).clamp(205., 960.);
+        let path = p.to_owned();
+        let hash = self.hash.clone();
+        let parent = self.parent.clone();
+        let file = f.clone();
+        if let Some(view) = self
+            .preview
+            .get(ui, move || Self::file_preview(&path, &hash, &parent, &file))
+        {
+            ui.push_id((&self.hash, self.index), |ui| {
+                view.draw(ui, p, mode, [&before, &after], h)
+            });
+        }
+        ui.collapsing("Full commit patch", |ui| {
+            let path = p.to_owned();
+            let hash = self.hash.clone();
+            if let Some(text) = self.patch.get(ui, move || {
+                output(&path, &["show", "--no-ext-diff", "--no-textconv", &hash])
+            }) {
+                ScrollArea::both().max_height(220.).show(ui, |ui| {
+                    ui.monospace(text.as_str());
+                });
+            }
         });
     }
 }

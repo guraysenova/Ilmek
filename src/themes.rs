@@ -538,6 +538,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cached_loop_follows_theme_switches() {
+        let ctx = egui::Context::default();
+        let mut app = Dashboard::default();
+        let sample = parse_theme(&include_bytes!("../docs/themes/harbor.json")[..]).unwrap();
+        app.settings
+            .prefs
+            .themes
+            .insert(sample.name, sample.palette);
+        for (name, width) in [("Light", 470.), ("Harbor", 920.), ("Dark", 470.)] {
+            app.settings.prefs.select_theme(name);
+            app.apply_theme(&ctx);
+            let expected = color(app.settings.prefs.selected_theme().1.text);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.),
+                )),
+                ..Default::default()
+            };
+            let frame = ctx.run(input, |ctx| app.navigation(ctx, true));
+            let texture = ctx.data(|d| {
+                d.get_temp::<egui::TextureHandle>(egui::Id::new("ilmek-brand"))
+                    .unwrap()
+            });
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill_texture_id() == texture.id()
+                    && r.fill == expected
+            )));
+        }
+    }
+
+    #[test]
     fn old_settings_and_custom_themes_round_trip() {
         for light in [false, true] {
             let prefs: desk::Prefs =

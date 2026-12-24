@@ -1,5 +1,6 @@
 use super::*;
 mod overview;
+mod workbench;
 pub(crate) use overview::Overview;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,6 +12,7 @@ const MENU: &str = include_str!("actions.txt");
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub shortcuts: BTreeMap<String, shortcuts::Binding>,
     pub providers: providers::Profiles,
     pub ai: assistant::Config,
     pub options: studio::Options,
@@ -53,6 +55,7 @@ pub struct Desk {
     pub paused: Arc<AtomicBool>,
     pub discover: bool,
 
+    initialize: bool,
     url: String,
     name: String,
     branch: String,
@@ -567,6 +570,146 @@ impl Dashboard {
             });
         }
     }
+    fn activity_page(&mut self, ui: &mut egui::Ui) {
+        let log = &self.settings.prefs.log;
+        if log.is_empty() {
+            interface::state_panel(
+                ui,
+                "No recent operations",
+                "Completed repository operations will appear here with their results.",
+            );
+            return;
+        }
+        let compact = ui.available_width() < 550.;
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.nav.activity_filter)
+                    .hint_text("Filter by repository or operation")
+                    .desired_width((ui.available_width() - 115.).max(140.)),
+            );
+            if ui
+                .button("Export log")
+                .on_hover_text("Save the full log, including filtered entries")
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("ilmek.log")
+                    .save_file()
+                {
+                    if let Err(e) = fs::write(path, log.join("\n")) {
+                        self.error = e.to_string();
+                    }
+                }
+            }
+        });
+        let query = self.nav.activity_filter.trim().to_lowercase();
+        let rows: Vec<_> = log
+            .iter()
+            .rev()
+            .filter(|s| s.to_lowercase().contains(&query))
+            .map(|s| ActivityEntry::parse(s))
+            .collect();
+        let passed = rows.iter().filter(|r| r.result == "OK").count();
+        let failed = rows.iter().filter(|r| r.result == "Failed").count();
+        ui.horizontal_wrapped(|ui| {
+            for (value, label, count) in [
+                (None, "All", rows.len()),
+                (Some(true), "Passed", passed),
+                (Some(false), "Failed", failed),
+            ] {
+                ui.selectable_value(
+                    &mut self.nav.activity_result,
+                    value,
+                    format!("{label}  {count}"),
+                );
+            }
+        });
+        let filter = self.nav.activity_result;
+        let rows: Vec<_> = rows.into_iter().filter(|r| r.matches(filter)).collect();
+        if rows.is_empty() {
+            ui.label("No matching operations");
+            if ui.button("Clear filters").clicked() {
+                self.nav.activity_filter.clear();
+                self.nav.activity_result = None;
+            }
+            return;
+        }
+        let repository_width = ((ui.available_width() - 145.) * 0.6).max(65.);
+        let cell = |ui: &mut egui::Ui, width: f32, label: egui::RichText| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 24.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    ui.add(egui::Label::new(label).truncate())
+                },
+            )
+            .inner
+        };
+        ui.spacing_mut().item_spacing.y = 4.;
+        if !compact {
+            ui.horizontal(|ui| {
+                cell(ui, 75., egui::RichText::new("Result").weak());
+                cell(
+                    ui,
+                    repository_width,
+                    egui::RichText::new("Repository").weak(),
+                );
+                ui.weak("Operation");
+            });
+        }
+        ui.separator();
+        for (index, row) in rows.into_iter().enumerate() {
+            ui.push_id((index, row.raw), |ui| {
+                ui.horizontal(|ui| {
+                    let color = match row.result {
+                        "OK" => interface::accent(ui),
+                        "Failed" => ui.visuals().error_fg_color,
+                        _ => ui.visuals().text_color(),
+                    };
+                    cell(ui, 75., egui::RichText::new(row.result).color(color));
+                    let width = (ui.available_width() - 48.).max(65.);
+                    if compact {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 36.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(width);
+                                ui.add(egui::Label::new(row.repository).truncate())
+                                    .on_hover_text(row.repository);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(row.operation).weak())
+                                        .truncate(),
+                                )
+                                .on_hover_text(row.operation);
+                            },
+                        );
+                    } else {
+                        cell(ui, repository_width, egui::RichText::new(row.repository))
+                            .on_hover_text(row.repository);
+                        cell(
+                            ui,
+                            (ui.available_width() - 48.).max(60.),
+                            egui::RichText::new(row.operation),
+                        )
+                        .on_hover_text(row.operation);
+                    }
+                    ui.menu_button("•••", |ui| {
+                        if ui.button("Copy entry").clicked() {
+                            ui.ctx().copy_text(row.raw.to_owned());
+                            ui.close_menu();
+                        }
+                        if !row.operation.is_empty() && ui.button("Copy repository path").clicked()
+                        {
+                            ui.ctx().copy_text(row.repository.to_owned());
+                            ui.close_menu();
+                        }
+                    });
+                });
+                ui.separator();
+            });
+        }
+    }
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.heading("Settings");
@@ -661,6 +804,8 @@ impl Dashboard {
                                             "Backup" => self.backups(ui),
                                             "Automation" => self.automation(ui),
                                             "Schedules" => self.scheduled_ui(ui),
+                                            "Activity" => self.activity_page(ui),
+                                            "Shortcuts" => self.shortcut_settings(ui),
                                             "Appearance" => {
                                                 let mut dirty = false;
                                                 self.theme_controls(ui);
@@ -796,72 +941,185 @@ impl Dashboard {
         }
     }
     fn create(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Clone or initialize a repository");
-        let root = self.clone_options(ui);
-        let d = &mut self.desk;
-        ui.label("HTTPS or SSH URL · leave blank to initialize");
-        ui.text_edit_singleline(&mut d.url);
-        ui.label("New folder name");
-        ui.text_edit_singleline(&mut d.name);
-        ui.label("Branch (optional)");
-        ui.text_edit_singleline(&mut d.branch);
-        if !d.url.trim().is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut d.shallow, "Shallow clone");
-                ui.checkbox(&mut d.recursive, "Include submodules");
-            });
-        }
-        if ui.button("Preview").clicked() {
-            let Some(root) = root else {
-                self.error = "Choose a destination folder".into();
-                return;
-            };
-            let name = d.name.trim();
-            if !library::valid_name(name)
-                || root.join(name).exists()
-                || name.starts_with('-')
-                || name == ".git"
-            {
-                self.error = "Choose an unused folder name".into();
-                return;
-            }
-            let url = d.url.trim();
-            if !url.is_empty()
-                && !(url.starts_with("git@")
-                    || url.starts_with("ssh://")
-                    || url.starts_with("https://") && !url.contains('@'))
-            {
-                self.error = "Use HTTPS without credentials or SSH".into();
-                return;
-            }
-            let mut args: Args = vec![
-                "git".into(),
-                if url.is_empty() { "init" } else { "clone" }.into(),
-            ];
-            if !d.branch.is_empty() {
-                args.extend([
-                    if url.is_empty() {
-                        "--initial-branch"
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.desk.initialize, false, "Clone from URL");
+            ui.selectable_value(&mut self.desk.initialize, true, "New local repository");
+        });
+        ui.add_space(8.);
+        let init = self.desk.initialize;
+        let width = ui.available_width();
+        let wide = width >= 755.;
+        let layout = if wide {
+            egui::Layout::left_to_right(egui::Align::Min)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
+            let panel = egui::Frame::group(ui.style())
+                .fill(ui.visuals().faint_bg_color)
+                .inner_margin(14);
+            let root = ui
+                .vertical(|ui| {
+                    ui.set_width(if wide { width * 0.6 } else { width });
+                    panel
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 7.;
+                            if !init {
+                                ui.label("Repository URL");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.desk.url)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("HTTPS or SSH"),
+                                );
+                            }
+                            let root = self.clone_options(ui);
+                            let d = &mut self.desk;
+                            ui.columns(2, |cols| {
+                                cols[0].label("Folder name");
+                                cols[0].text_edit_singleline(&mut d.name);
+                                cols[1].label(if init {
+                                    "Initial branch · Optional"
+                                } else {
+                                    "Branch · Optional"
+                                });
+                                cols[1].text_edit_singleline(&mut d.branch);
+                            });
+                            if !init {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut d.shallow, "Shallow clone");
+                                    ui.checkbox(&mut d.recursive, "Include submodules");
+                                });
+                            }
+                            root
+                        })
+                        .inner
+                })
+                .inner;
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                panel.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 10.;
+                    let d = &self.desk;
+                    ui.heading(if init {
+                        "Repository summary"
                     } else {
-                        "--branch"
+                        "Clone summary"
+                    });
+                    ui.weak(if init { "New repository" } else { "Local copy" });
+                    let name = d.name.trim();
+                    if let Some(path) = root.as_ref().filter(|_| library::valid_name(name)) {
+                        ui.monospace(path.join(name).display().to_string());
+                    } else {
+                        ui.weak("Choose a destination and enter a valid folder name.");
                     }
-                    .into(),
-                    d.branch.clone(),
-                ])
-            }
-            if !url.is_empty() {
-                if d.shallow {
-                    args.extend(["--depth".into(), "1".into()])
-                }
-                if d.recursive {
-                    args.push("--recurse-submodules".into())
-                }
-                args.push(url.into())
-            }
-            args.push(name.into());
-            d.pending = vec![(root, vec![args])];
-            self.error.clear()
+                    ui.separator();
+                    ui.label(if d.branch.is_empty() {
+                        "Default branch".to_owned()
+                    } else {
+                        format!("Branch · {}", d.branch)
+                    });
+                    if let Some(category) = d
+                        .browser
+                        .category
+                        .and_then(|i| self.settings.categories.get(i))
+                    {
+                        ui.label(format!("Category · {}", category.name));
+                    }
+                    if init {
+                        ui.label("Empty Git repository");
+                    } else {
+                        ui.label(if d.shallow {
+                            "Shallow clone · Depth 1"
+                        } else {
+                            "Full history"
+                        });
+                        ui.label(if d.recursive {
+                            "Submodules included"
+                        } else {
+                            "No submodules"
+                        });
+                    }
+                    ui.separator();
+                    let ready = root.is_some()
+                        && library::valid_name(name)
+                        && (init || !d.url.trim().is_empty());
+                    if ui
+                        .add_enabled_ui(ready, |ui| {
+                            interface::primary(
+                                ui,
+                                if init {
+                                    "Preview repository"
+                                } else {
+                                    "Preview clone"
+                                },
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.preview_create(root);
+                    }
+                });
+            });
+        });
+    }
+    fn preview_create(&mut self, root: Option<PathBuf>) {
+        let d = &mut self.desk;
+        let Some(root) = root else {
+            self.error = "Choose a destination folder".into();
+            return;
+        };
+        let name = d.name.trim();
+        if !library::valid_name(name)
+            || root.join(name).exists()
+            || name.starts_with('-')
+            || name == ".git"
+        {
+            self.error = "Choose an unused folder name".into();
+            return;
         }
+        let url = if d.initialize { "" } else { d.url.trim() };
+        if !d.initialize && url.is_empty() {
+            self.error = "Enter a repository URL".into();
+            return;
+        }
+        if !url.is_empty()
+            && !(url.starts_with("git@")
+                || url.starts_with("ssh://")
+                || url.starts_with("https://") && !url.contains('@'))
+        {
+            self.error = "Use HTTPS without credentials or SSH".into();
+            return;
+        }
+        let mut args: Args = vec![
+            "git".into(),
+            if url.is_empty() { "init" } else { "clone" }.into(),
+        ];
+        if !d.branch.is_empty() {
+            args.extend([
+                if url.is_empty() {
+                    "--initial-branch"
+                } else {
+                    "--branch"
+                }
+                .into(),
+                d.branch.clone(),
+            ])
+        }
+        if !url.is_empty() {
+            if d.shallow {
+                args.extend(["--depth".into(), "1".into()])
+            }
+            if d.recursive {
+                args.push("--recurse-submodules".into())
+            }
+            args.push(url.into())
+        }
+        args.push(name.into());
+        d.pending = vec![(root, vec![args])];
+        self.error.clear()
     }
     fn editor(&mut self, ui: &mut egui::Ui) {
         let Some(c) = &mut self.desk.conflict else {
@@ -1059,135 +1317,91 @@ impl Dashboard {
                     .any(|(code, _)| changes::conflicted(code)))
     }
     fn actions(&mut self, ui: &mut egui::Ui) {
-        if self.desk.paths.len() == 1 {
-            let p = self.desk.paths[0].clone();
+        if self.desk.paths.len() != 1 {
+            ui.heading(format!("{} repositories", self.desk.paths.len()));
+            let mut page = self.desk.page.clone();
             ui.horizontal_wrapped(|ui| {
-                ui.heading(p.file_name().unwrap_or_default().to_string_lossy())
-                    .on_hover_text(p.display().to_string());
-                self.branch_picker(ui, &p);
-                if self.desk.page == "Changes" {
-                    self.sync_buttons(ui, &p);
+                let conflicts = self.show_conflict_tab();
+                for item in ["Changes", "History", "Branches", "Sync", "Conflicts"] {
+                    if item == "Conflicts" && !conflicts {
+                        continue;
+                    }
+                    if interface::tab(ui, page == item, item).clicked() {
+                        page = item.into()
+                    }
                 }
-                ui.menu_button("Repository", |ui| {
-                    ui.menu_button("Categories…", |ui| {
-                        self.category_menu(ui, std::slice::from_ref(&p))
-                    });
-                    self.location_menu(ui, &p);
-                    ui.collapsing("Repository notes", |ui| {
-                        if ui
-                            .text_edit_multiline(
-                                self.settings.prefs.notes.entry(p.clone()).or_default(),
-                            )
-                            .changed()
+                for (name, items) in [
+                    (
+                        "Hosting",
+                        &[
+                            "Reviews",
+                            "GitHub",
+                            "Pull requests",
+                            "Issues",
+                            "Actions",
+                            "Releases",
+                        ][..],
+                    ),
+                    (
+                        "More",
+                        &[
+                            "Stashes",
+                            "Conflicts",
+                            "Tags",
+                            "Remotes",
+                            "Advanced",
+                            "Recovery",
+                        ][..],
+                    ),
+                ] {
+                    if name == "Hosting" && self.settings.prefs.providers.current().is_some() {
+                        if self.desk.paths.len() == 1
+                            && interface::tab(ui, page == "Reviews", "Hosting").clicked()
                         {
-                            self.persist()
+                            page = "Reviews".into();
                         }
-                    });
-                });
-                if self.desk.page != "Sync" {
-                    show_status(ui, self.details.get(&p));
+                        continue;
+                    }
+                    let active = page != "Conflicts" && items.contains(&page.as_str());
+                    let label = RichText::new(format!("{name}  ▼")).strong();
+                    ui.menu_button(
+                        if active {
+                            label.color(interface::accent(ui))
+                        } else {
+                            label
+                        },
+                        |ui| {
+                            for item in items {
+                                if *item == "Conflicts" && conflicts {
+                                    continue;
+                                }
+                                if *item == "Reviews" && self.desk.paths.len() != 1 {
+                                    continue;
+                                }
+                                if *item == "Advanced"
+                                    || (*item == "Pull requests" && self.desk.paths.len() == 1)
+                                {
+                                    ui.separator();
+                                }
+                                let title = match *item {
+                                    "GitHub" => "GitHub tools",
+                                    "Actions" => "Workflow runs",
+                                    "Advanced" => "Worktrees & tools",
+                                    _ => *item,
+                                };
+                                if ui.selectable_label(page == *item, title).clicked() {
+                                    page = (*item).into();
+                                    ui.close_menu()
+                                }
+                            }
+                        },
+                    );
                 }
             });
-            if !self.desk.pending.is_empty() {
-                return;
-            }
-        } else {
-            ui.heading(format!("{} repositories", self.desk.paths.len()));
+            self.workbench_page(page);
+            ui.separator();
         }
-        let mut page = self.desk.page.clone();
-        ui.horizontal_wrapped(|ui| {
-            let conflicts = self.show_conflict_tab();
-            for item in ["Changes", "History", "Branches", "Sync", "Conflicts"] {
-                if item == "Conflicts" && !conflicts {
-                    continue;
-                }
-                if interface::tab(ui, page == item, item).clicked() {
-                    page = item.into()
-                }
-            }
-            for (name, items) in [
-                (
-                    "Hosting",
-                    &[
-                        "Reviews",
-                        "GitHub",
-                        "Pull requests",
-                        "Issues",
-                        "Actions",
-                        "Releases",
-                    ][..],
-                ),
-                (
-                    "More",
-                    &[
-                        "Stashes",
-                        "Conflicts",
-                        "Tags",
-                        "Remotes",
-                        "Advanced",
-                        "Recovery",
-                    ][..],
-                ),
-            ] {
-                if name == "Hosting" && self.settings.prefs.providers.current().is_some() {
-                    if self.desk.paths.len() == 1
-                        && interface::tab(ui, page == "Reviews", "Hosting").clicked()
-                    {
-                        page = "Reviews".into();
-                    }
-                    continue;
-                }
-                let active = page != "Conflicts" && items.contains(&page.as_str());
-                let label = RichText::new(format!("{name}  ▼")).strong();
-                ui.menu_button(
-                    if active {
-                        label.color(interface::accent(ui))
-                    } else {
-                        label
-                    },
-                    |ui| {
-                        for item in items {
-                            if *item == "Conflicts" && conflicts {
-                                continue;
-                            }
-                            if *item == "Reviews" && self.desk.paths.len() != 1 {
-                                continue;
-                            }
-                            if *item == "Advanced"
-                                || (*item == "Pull requests" && self.desk.paths.len() == 1)
-                            {
-                                ui.separator();
-                            }
-                            let title = match *item {
-                                "GitHub" => "GitHub tools",
-                                "Actions" => "Workflow runs",
-                                "Advanced" => "Worktrees & tools",
-                                _ => *item,
-                            };
-                            if ui.selectable_label(page == *item, title).clicked() {
-                                page = (*item).into();
-                                ui.close_menu()
-                            }
-                        }
-                    },
-                );
-            }
-        });
-        if page != self.desk.page {
-            self.providers.clear_review();
-            self.desk.page = page;
-            self.nav.file_filter.clear();
-            self.pane.text = None;
-            self.pane.extra = false;
-            self.pane.tab.clear();
-            self.desk.action.clear();
-            self.desk.search.clear();
-            self.extra.source.clear();
-            if self.desk.paths.len() == 1 && self.desk.page == "Changes" {
-                self.desk.files = changes(&self.desk.paths[0])
-            }
-        }
-        ui.separator();
+
         if self.desk.paths.len() == 1 {
             if self.desk.page == "Reviews" {
                 ui.heading("Reviews");
@@ -1305,7 +1519,10 @@ impl Dashboard {
             ui.horizontal_wrapped(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut d.search)
-                        .hint_text("Find an action · Ctrl / Cmd K")
+                        .hint_text(format!(
+                            "Find an action · {}",
+                            shortcuts::Action::Actions.label(&self.settings.prefs)
+                        ))
                         .desired_width(205.),
                 );
                 if self.nav.focus_actions {
@@ -1616,7 +1833,14 @@ impl Dashboard {
             self.settings_page(ui);
             return;
         }
-        self.page_intro(ui);
+        if self.desk.paths.len() == 1 && self.desk.diff.is_none() && self.desk.conflict.is_none() {
+            self.workbench(ui);
+        } else {
+            self.page_intro(ui);
+            self.scroll_page(ui);
+        }
+    }
+    fn scroll_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt(("view", &self.desk.page))
             .show(ui, |ui| {
@@ -1633,50 +1857,6 @@ impl Dashboard {
                     match self.desk.page.as_str() {
                         "GitHub browser" => self.hub(ui),
                         "Accounts" => self.provider_accounts(ui),
-                        "Activity" => {
-                            if self.settings.prefs.log.is_empty() {
-                                interface::state_panel(ui, "No recent operations", "Completed repository operations will appear here with their results.");
-                                return;
-                            }
-                            ui.heading("Recent operations");
-                            if ui.button("Export log").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("ilmek.log")
-                                    .save_file()
-                                {
-                                    if let Err(e) =
-                                        fs::write(path, self.settings.prefs.log.join("\n"))
-                                    {
-                                        self.error = e.to_string()
-                                    }
-                                }
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.desk.search)
-                                    .hint_text("Filter by repository or result"),
-                            );
-                            let query=self.desk.search.trim().to_lowercase();
-                            let mut matches=self.settings.prefs.log.iter().rev().filter(|s|s.to_lowercase().contains(&query)).peekable();
-                            if matches.peek().is_none() {
-                                ui.label("No matching operations");
-                                if ui.button("Clear filter").clicked() {self.desk.search.clear();}
-                            }
-                            for l in matches {
-                                ui.horizontal_wrapped(|ui| {
-                                    let (state, rest) = l.split_once("  ").unwrap_or(("", l));
-                                    ui.colored_label(
-                                        if state == "OK" {
-                                            crate::interface::accent(ui)
-                                        } else {
-                                            Color32::LIGHT_RED
-                                        },
-                                        state,
-                                    );
-                                    ui.label(rest);
-                                });
-                                ui.separator();
-                            }
-                        }
                         "Clone / Init" => self.create(ui),
                         _ => self.actions(ui),
                     }
@@ -2123,6 +2303,39 @@ fn conflict_tab_follows_repository_and_current_page() {
 }
 
 #[test]
+fn layouts_clone_and_init_keep_separate_options() {
+    let mut app = Dashboard::default();
+    let root = std::env::temp_dir().join(format!("ilmek-preview-{}", std::process::id()));
+    app.desk.name = "demo".into();
+    app.desk.branch = "main".into();
+    app.desk.shallow = true;
+    app.desk.recursive = true;
+    app.preview_create(Some(root.clone()));
+    assert!(app.desk.pending.is_empty());
+    app.desk.url = "https://example.org/demo.git".into();
+    app.preview_create(Some(root.clone()));
+    assert_eq!(
+        app.desk.pending[0].1[0],
+        [
+            "git",
+            "clone",
+            "--branch",
+            "main",
+            "--depth",
+            "1",
+            "--recurse-submodules",
+            "https://example.org/demo.git",
+            "demo"
+        ]
+    );
+    app.desk.initialize = true;
+    app.preview_create(Some(root));
+    assert_eq!(
+        app.desk.pending[0].1[0],
+        ["git", "init", "--initial-branch", "main", "demo"]
+    );
+}
+#[test]
 fn render_views() {
     let ctx = egui::Context::default();
     let mut app = Dashboard::default();
@@ -2174,6 +2387,50 @@ impl Desk {
     }
 }
 
+struct ActivityEntry<'a> {
+    raw: &'a str,
+    result: &'a str,
+    repository: &'a str,
+    operation: &'a str,
+}
+impl<'a> ActivityEntry<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let (result, rest) = raw
+            .split_once("  ")
+            .filter(|(state, _)| matches!(*state, "OK" | "Failed"))
+            .unwrap_or(("—", raw));
+        let (repository, operation) = if result == "—" {
+            (rest, "")
+        } else {
+            rest.rsplit_once("  ").unwrap_or((rest, ""))
+        };
+        Self {
+            raw,
+            result,
+            repository,
+            operation,
+        }
+    }
+    fn matches(&self, filter: Option<bool>) -> bool {
+        match filter {
+            None => true,
+            Some(true) => self.result == "OK",
+            Some(false) => self.result == "Failed",
+        }
+    }
+}
+#[test]
+fn compact_activity_preserves_paths_and_handles_older_entries() {
+    let entry = ActivityEntry::parse("Failed  Work  copy/my repo  Push");
+    assert_eq!(entry.repository, "Work  copy/my repo");
+    assert_eq!(entry.operation, "Push");
+    assert!(entry.matches(Some(false)));
+    assert!(!entry.matches(Some(true)));
+    let old = ActivityEntry::parse("unstructured  log");
+    assert!(old.matches(None));
+    assert!(!old.matches(Some(false)));
+    assert_eq!(old.repository, old.raw);
+}
 fn matches_setting(key: &str, label: &str, help: &str, query: &str) -> bool {
     let keywords=match key {
         "Appearance"=>"dark light theme colors custom import export palette compact recent tabs categories order sort font size zoom split single pane unified sidebar",
@@ -2183,6 +2440,8 @@ fn matches_setting(key: &str, label: &str, help: &str, query: &str) -> bool {
         "Updates"=>"advanced key minisign github version",
         "Workspace"=>"root discovery repository path folder scan exclusions ignore unignore ignored",
         "Backup"=>"advanced json replace restore backup",
+        "Shortcuts"=>"rebind hotkeys keybindings keys",
+        "Activity"=>"history recent operations log",
         _=>"automation timer schedules"
     };
     let text = format!("{label} {help} {keywords}").to_lowercase();
@@ -2214,6 +2473,16 @@ const SECTIONS: &[(&str, &str, &str)] = &[
         "Schedules",
         "Workflows",
         "Schedule saved workflows and review upcoming runs.",
+    ),
+    (
+        "Activity",
+        "Activity",
+        "Search recent operations and export the log for troubleshooting.",
+    ),
+    (
+        "Shortcuts",
+        "Keyboard shortcuts",
+        "Select a shortcut to change its keys.",
     ),
     (
         "AI",
@@ -2275,6 +2544,8 @@ fn settings_pages_are_separate_and_searchable() {
             ("minisign", "Updates"),
             ("ollama", "AI & tools"),
             ("status interval", "Sync & notifications"),
+            ("rebind", "Keyboard shortcuts"),
+            ("operations", "Activity"),
             ("unknownxyz", "No matching settings"),
         ] {
             app.nav.settings_query = query.into();

@@ -1,5 +1,13 @@
 # Ilmek changelog
 
+## [0.1.5](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.5) — 2026-12-24
+
+- **Inspect sprites in Changes and History.** Turn on **Pixel perfect** next to the zoom slider to keep edges sharp. The setting follows you between previews until you close Ilmek.
+- **Review past commits.** Select a commit in the graph, filter its files and expand a text or image comparison. The repository sidebar folds into a menu in narrow windows.
+- **Manage categories.** Scan folders directly into a category, choose which blocked repositories to trust and review the selection before confirming.
+- **Customize shortcuts.** Open Settings to rebind keys or review Activity. Account setup, cloning and workflow runs have updated layouts.
+- **Recognize Ilmek across themes.** The loop follows the theme in the app and on the website. Desktop packages use the new full-color icon.
+
 ## [0.1.4](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.4) — 2026-12-23
 
 ### Workspace and categories

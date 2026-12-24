@@ -1,10 +1,12 @@
 # Git hosting accounts and self-hosted servers
 
-Open **Hosting → Accounts → Add account**. Choose the host, give the profile a unique name such as Work or Personal, and complete the fields for that host. Use **Save & browse** to load repositories. For GitHub CLI, use the existing sign-in panel under Accounts.
+Open **Hosting → Sign-in & accounts → + Add account**. Choose the host in the provider sidebar (or the dropdown in a narrow window), give the profile a unique name such as Work or Personal, and complete the fields for that host. Use **Save & browse** to load repositories. Select a profile to inspect its details. The list moves above the controls in narrow windows. **Active** marks the current browsing profile regardless of lock status. Choose **Browse** to switch profiles.
 
-If the GitHub browser reports that `gh` is missing, install [GitHub CLI](https://cli.github.com/) and use **Hosting → Accounts → Browser sign-in**, or select a saved GitHub account. Local folder scans only require Git.
+If the GitHub browser reports that `gh` is missing, install [GitHub CLI](https://cli.github.com/) and use **Hosting → Sign-in & accounts → GitHub CLI → Browser sign-in**, or select a saved GitHub account. Local folder scans only require Git.
 
 For a custom installation, set `ILMEK_GH_PATH` to the absolute path of the executable, for example `D:\Tools\GitHub CLI\gh.exe`, and restart Ilmek. Windows checks that path, your home directory’s `.local/bin`, directories on PATH, then Program Files. GitHub Desktop alone doesn't supply the required CLI.
+
+Select **GitHub CLI → Check accounts** and expand **Connection details** to see the GitHub CLI executable, configuration directory and saved github.com account status. It checks stored sign-ins independently of token environment variables. If the terminal and Ilmek disagree, compare the executable and configuration directory, including any `ILMEK_GH_PATH` or `GH_CONFIG_DIR` override. If `gh auth status --hostname github.com` reports no accounts, complete **Browser sign-in** and wait for confirmation before checking again. Signing into github.com in a browser alone does not sign in the CLI.
 
 ![Hosting accounts with an example self-hosted GitLab profile and a generic Git collection](images/accounts.png)
 
@@ -30,7 +32,7 @@ Use **Hosting → Browse & clone** to switch profiles. The second dropdown group
 
 ![Repository filters with a GitLab group selected](images/providers.png)
 
-Choose a folder once per profile and namespace. Select **Cloned** to open local copies or assign several to a category. **Not cloned** shows projects without a matching remote in known locations. The dashboard prefers origin when a repository has several remotes. Custom SSH aliases can prevent matching.
+Click the destination beside **Clone into** to choose a folder per profile and namespace. The bottom bar shows visible selections. **Clone selected** opens a preview for missing repositories, while **Categories** applies to selected local copies. Hidden selections are excluded. **Clear** clears all checks. Select **Cloned** to open local copies or assign several to a category. **Not cloned** shows projects without a matching remote in known locations. The dashboard prefers origin when a repository has several remotes. Custom SSH aliases can prevent matching.
 
 For a new clone, inspect the suggested URL and directory. Profiles use HTTPS by default. **Prefer SSH** uses the host’s SSH address when it matches the repository. Otherwise the browser displays the HTTPS address. For custom SSH aliases, use **Clone / New** or a generic Git collection.
 

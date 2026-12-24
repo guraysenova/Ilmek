@@ -17,7 +17,7 @@ class PublicDocs(unittest.TestCase):
                                             ".github/copilot-instructions.md")]
         for page in guides + list((ROOT / "docs").glob("*.md")):
             text = page.read_text()
-            for link in re.findall(r'\]\(([^)]+)\)|<img src="([^"]+)"', text):
+            for link in re.findall(r'\]\(([^)]+)\)|<(?:img src|a href)="([^"]+)"', text):
                 dest = link[0] or link[1]
                 if dest.startswith("#"):
                     headings = re.findall(r'^## (.+)$', text, re.M)
@@ -49,7 +49,9 @@ class PublicDocs(unittest.TestCase):
                 self.assertEqual((dest / "robots.txt").exists(), not subdir)
                 self.assertIn(site["RAW"] + "AGENTS.md", (dest / "llms.txt").read_text())
                 self.assertIn("Pull all", (dest / "llms-full.txt").read_text())
-                for asset in ("ilmek.png", "workspace.png"):
+                self.assertIn('stroke="currentColor"', page)
+                self.assertIn('href="ilmek.svg"', page)
+                for asset in ("ilmek.png", "ilmek.svg", "workspace.png"):
                     self.assertTrue((dest / asset).is_file())
 
 

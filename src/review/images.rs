@@ -9,7 +9,12 @@ type Frame = (egui::ColorImage, String);
 enum Side {
     Missing,
     Loading(Receiver<Result<Frame, String>>),
-    Ready(egui::TextureHandle, String),
+    Ready(
+        egui::TextureHandle,
+        String,
+        std::sync::Arc<egui::ColorImage>,
+        bool,
+    ),
     Failed(String),
 }
 pub(super) struct Images {
@@ -44,6 +49,14 @@ fn decode(bytes: Vec<u8>) -> Result<Frame, String> {
         ),
         format!("{w} × {h} px"),
     ))
+}
+fn image_scale(fit: f32, zoom: f32, pixels_per_point: f32, pixel: bool) -> f32 {
+    let scale = fit * zoom;
+    if pixel && scale * pixels_per_point >= 1. {
+        (scale * pixels_per_point).floor() / pixels_per_point
+    } else {
+        scale
+    }
 }
 impl Images {
     pub fn supported(sources: &[Source; 2]) -> bool {
@@ -89,6 +102,8 @@ impl Images {
         }
     }
     pub fn draw(&mut self, ui: &mut Ui, labels: [&str; 2], height: f32) {
+        let key = egui::Id::new("image_pixel_perfect");
+        let mut pixel = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.single, None, "Split");
             ui.selectable_value(&mut self.single, Some(0), "Before");
@@ -101,7 +116,19 @@ impl Images {
                     .suffix("×")
                     .fixed_decimals(1),
             );
+            if ui
+                .checkbox(&mut pixel, "Pixel perfect")
+                .on_hover_text("Keep sprite edges sharp at whole physical pixel multiples")
+                .changed()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(key, pixel));
+            }
         });
+        let options = if pixel {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
         ui.separator();
         ui.columns(if self.single.is_some() { 1 } else { 2 }, |cols| {
             for (column, ui) in cols.iter_mut().enumerate() {
@@ -110,13 +137,13 @@ impl Images {
                 if let Side::Loading(rx) = side {
                     match rx.try_recv() {
                         Ok(Ok((image, info))) => {
+                            let image = std::sync::Arc::new(image);
                             *side = Side::Ready(
-                                ui.ctx().load_texture(
-                                    format!("image-{i}"),
-                                    image,
-                                    egui::TextureOptions::LINEAR,
-                                ),
+                                ui.ctx()
+                                    .load_texture(format!("image-{i}"), image.clone(), options),
                                 info,
+                                image,
+                                pixel,
                             )
                         }
                         Ok(Err(e)) => *side = Side::Failed(e),
@@ -137,11 +164,16 @@ impl Images {
                     Side::Failed(e) => {
                         ui.weak(e.as_str());
                     }
-                    Side::Ready(tex, info) => {
+                    Side::Ready(tex, info, image, was_pixel) => {
+                        if *was_pixel != pixel {
+                            tex.set(image.clone(), options);
+                            *was_pixel = pixel;
+                        }
                         ui.weak(info.as_str());
                         let size = tex.size_vec2();
                         let fit = (ui.available_width() / size.x).min(height / size.y);
-                        let target = size * fit * self.zoom;
+                        let target =
+                            size * image_scale(fit, self.zoom, ui.ctx().pixels_per_point(), pixel);
                         ScrollArea::both()
                             .id_salt(("picture", i))
                             .max_height(height)
@@ -188,6 +220,13 @@ impl Images {
 mod tests {
     use super::*;
     #[test]
+    fn pixel_zoom_respects_display_scale_and_fit() {
+        assert_eq!(image_scale(3.5, 1., 1., true), 3.);
+        assert_eq!(image_scale(3.5, 2., 1.5, true) * 1.5, 10.);
+        assert_eq!(image_scale(0.25, 1., 2., true), 0.25);
+        assert_eq!(image_scale(3.5, 1., 1., false), 3.5);
+    }
+    #[test]
     fn png_versions_and_alpha() {
         let root = std::env::temp_dir().join(format!("gd-pictures-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
@@ -211,7 +250,7 @@ mod tests {
         };
         save(15);
         save(180);
-        let c = Commit::load(&root, &git(&["rev-parse", "HEAD"])).unwrap();
+        let mut c = Commit::load(&root, &git(&["rev-parse", "HEAD"])).unwrap();
         let view = c.preview(&root).unwrap();
         assert!(Images::supported(&view.sources));
         let pixels = |s: &Source| decode(s.bytes(&root, 32).unwrap()).unwrap().0.pixels;
@@ -223,6 +262,39 @@ mod tests {
         assert_eq!(b, pixels(&Source::Blob(":0:tile.PNG".into())));
         assert_eq!(b, pixels(&Source::Disk("tile.PNG".into())));
         assert!(decode(vec![0, 1, 2]).is_err());
+        // History must keep the parent and commit available in both layouts.
+        let ctx = egui::Context::default();
+        let mut mode = Mode::Split;
+        for mut expanded in [false, true] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let frame = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        c.show(ui, &root, &mut mode, &mut expanded);
+                    });
+                });
+                let labels: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(labels.contains(&if expanded {
+                    "Show commits"
+                } else {
+                    "Expand preview"
+                }));
+                if labels.contains(&"Fit") {
+                    assert!(labels.iter().any(|s| s.contains("Parent ·")));
+                    assert!(labels.iter().any(|s| s.contains("Commit ·")));
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{labels:?}");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

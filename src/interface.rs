@@ -1,19 +1,20 @@
 use super::*;
-use egui::{Button, Key, Ui};
+use egui::{Button, Ui};
+use shortcuts::Action;
 #[derive(Default)]
 pub struct Navigation {
     pub tray_filter: Option<&'static str>,
     pub focus: bool,
     pub category_name: String,
-    pub member_query: String,
-    pub members_only: bool,
     pub show_ignored: bool,
     pub anchor: Option<PathBuf>,
     pub selected_only: bool,
-    pub help: bool,
+    pub shortcuts: shortcuts::Editor,
     pub file_filter: String,
     pub focus_actions: bool,
     pub settings_query: String,
+    pub activity_filter: String,
+    pub activity_result: Option<bool>,
 }
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -65,7 +66,7 @@ pub fn primary(ui: &mut Ui, label: impl Into<String>) -> egui::Response {
         .fill(accent(ui)),
     )
 }
-fn select_range(
+pub(super) fn select_range(
     set: &mut BTreeSet<PathBuf>,
     paths: &[PathBuf],
     anchor: Option<&PathBuf>,
@@ -104,25 +105,38 @@ fn compact_label(ui: &mut Ui, width: f32, text: &str, color: Color32) {
 }
 impl Dashboard {
     pub fn navigation(&mut self, ctx: &egui::Context, unlocked: bool) {
+        let available = unlocked && !self.capture_shortcut(ctx);
         let home = self.desk.page.is_empty();
-        let back = unlocked
+        let back = available
             && !home
             && !ctx.wants_keyboard_input()
-            && ctx.input(|i| i.key_pressed(Key::Escape));
+            && Action::Back.pressed(ctx, &self.settings.prefs);
         if back {
             self.desk = Default::default()
         }
-        if unlocked && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Comma)) {
+        if available && Action::Preferences.pressed(ctx, &self.settings.prefs) {
             self.nav.settings_query.clear();
             self.open_desk(vec![], "Workspace");
         }
-        if unlocked && home && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
-            self.nav.focus = true
+        if available
+            && home
+            && self.editing
+            && !ctx.wants_keyboard_input()
+            && Action::Back.pressed(ctx, &self.settings.prefs)
+        {
+            self.editing = false;
         }
-        if unlocked && home && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::R)) {
+        if available && home && Action::Find.pressed(ctx, &self.settings.prefs) {
+            if self.editing {
+                self.category_ui.focus = true;
+            } else {
+                self.nav.focus = true;
+            }
+        }
+        if available && home && Action::Refresh.pressed(ctx, &self.settings.prefs) {
             self.scan_view(true)
         }
-        if unlocked && !home && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+        if available && !home && Action::Actions.pressed(ctx, &self.settings.prefs) {
             self.nav.focus_actions = true
         }
         egui::TopBottomPanel::top("navigation")
@@ -142,7 +156,7 @@ impl Dashboard {
                         .unwrap_or_else(|| {
                             let image = egui::ColorImage::from_rgba_unmultiplied(
                                 [128, 128],
-                                include_bytes!("../assets/ilmek.rgba"),
+                                include_bytes!("../assets/loop.rgba"),
                             );
                             let texture =
                                 ui.ctx()
@@ -150,7 +164,10 @@ impl Dashboard {
                             ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
                             texture
                         });
-                    ui.image((mark.id(), egui::vec2(26., 26.)));
+                    ui.add(
+                        egui::Image::new((mark.id(), egui::vec2(26., 26.)))
+                            .tint(ui.visuals().text_color()),
+                    );
                     if !home || ui.available_width() > 650. {
                         ui.label(RichText::new("Ilmek").strong().size(18.).color(accent(ui)));
                     }
@@ -159,7 +176,10 @@ impl Dashboard {
                         if !home
                             && ui
                                 .button("Back to list")
-                                .on_hover_text("Return to the repository list · Esc")
+                                .on_hover_text(format!(
+                                    "Return to the repository list · {}",
+                                    Action::Back.label(&self.settings.prefs)
+                                ))
                                 .clicked()
                         {
                             self.desk = Default::default()
@@ -173,7 +193,10 @@ impl Dashboard {
                             }
                             if ui
                                 .button("Settings")
-                                .on_hover_text("Settings · Ctrl / Cmd ,")
+                                .on_hover_text(format!(
+                                    "Settings · {}",
+                                    Action::Preferences.label(&self.settings.prefs)
+                                ))
                                 .clicked()
                             {
                                 if home {
@@ -182,38 +205,17 @@ impl Dashboard {
                                 self.nav.settings_query.clear();
                                 self.open_desk(vec![], "Workspace")
                             }
-                            for (name, pages) in [
-                                ("Hosting", &["GitHub browser", "Accounts"][..]),
-                                ("Manage", &["Activity", "Schedules"][..]),
-                            ] {
-                                ui.menu_button(name, |ui| {
-                                    for page in pages {
-                                        let label = match *page {
-                                            "Schedules" => "Workflows",
-                                            "GitHub browser" => "Browse & clone",
-                                            other => other,
-                                        };
-                                        if ui.button(label).clicked() {
-                                            self.nav.settings_query.clear();
-                                            self.open_desk(vec![], page);
-                                            ui.close_menu()
-                                        }
+                            ui.menu_button("Hosting", |ui| {
+                                for (page, label) in [
+                                    ("GitHub browser", "Browse & clone"),
+                                    ("Accounts", "Sign-in & accounts"),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        self.open_desk(vec![], page);
+                                        ui.close_menu();
                                     }
-                                    if name == "Manage" {
-                                        ui.separator();
-                                        if ui.button("Keyboard shortcuts").clicked() {
-                                            self.nav.help = true;
-                                            ui.close_menu()
-                                        }
-                                        ui.separator();
-                                        if ui.button("Quit Ilmek").clicked() {
-                                            self.studio.quit = true;
-                                            ui.close_menu();
-                                            ui.ctx().request_repaint();
-                                        }
-                                    }
-                                });
-                            }
+                                }
+                            });
                             if !self.settings.prefs.options.layout.no_tabs
                                 && !self.settings.prefs.tabs.is_empty()
                             {
@@ -244,7 +246,15 @@ impl Dashboard {
                                 .filter(|s| s.waiting)
                                 .count();
                             if due > 0 && ui.button(format!("{due} due")).clicked() {
-                                self.open_desk(vec![], "Automation")
+                                self.nav.settings_query.clear();
+                                self.open_desk(vec![], "Schedules")
+                            }
+                            if home {
+                                ui.separator();
+                                if ui.button("Quit Ilmek").clicked() {
+                                    self.studio.quit = true;
+                                    ui.close_menu();
+                                }
                             }
                         };
                         if home {
@@ -291,29 +301,18 @@ impl Dashboard {
                         self.repos.len()
                     ));
                 }
-                if ui.small_button("Shortcuts").clicked() {
-                    self.nav.help = true
+                if ui
+                    .add_enabled(
+                        unlocked && self.rx.is_none(),
+                        egui::Button::new("Shortcuts").small(),
+                    )
+                    .clicked()
+                {
+                    self.nav.settings_query.clear();
+                    self.open_desk(vec![], "Shortcuts");
                 }
             });
         });
-        egui::Window::new("Shortcuts & tips")
-            .open(&mut self.nav.help)
-            .resizable(false)
-            .show(ctx, |ui| {
-                for (k, v) in [
-                    ("Ctrl / ⌘ F", "Find a repository"),
-                    ("Ctrl / ⌘ R", "Rescan and fetch"),
-                    ("Ctrl / ⌘ K", "Search actions for checked rows in this view"),
-                    ("Shift + click", "Select or clear a range of checkboxes"),
-                    ("Esc", "Return to repositories outside text fields"),
-                    ("Right-click", "Open quick actions on a repository name"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.monospace(k);
-                        ui.label(v);
-                    });
-                }
-            });
     }
     pub fn batch_bar(&mut self, ui: &mut Ui, visible: &[PathBuf], chosen: &[PathBuf]) {
         ui.strong(format!("{} shown", visible.len()));
@@ -350,7 +349,7 @@ impl Dashboard {
         if visible.is_empty() {
             return;
         }
-        let shortcut = ui.input(|i| i.modifiers.command && i.key_pressed(Key::K));
+        let shortcut = Action::Actions.pressed(ui.ctx(), &self.settings.prefs);
         if shortcut && !chosen.is_empty() {
             self.open_desk(chosen.to_vec(), "Changes");
             self.nav.focus_actions = true
@@ -428,38 +427,74 @@ impl Dashboard {
         }
     }
     fn row_menu(&mut self, ui: &mut Ui, p: &Path) {
-        for item in [
-            "Changes",
-            "History",
-            "Branches",
-            "Conflicts",
-            "Pull",
-            "Push",
-            "Commit all",
-        ] {
-            if item == "Conflicts" && !self.has_conflicts(p) {
-                continue;
+        #[derive(Clone, Copy, Default)]
+        enum Page {
+            #[default]
+            Actions,
+            Categories,
+            Location,
+            Removal,
+        }
+        // Forget navigation when this popup stops rendering, including outside clicks.
+        let id = ui.make_persistent_id(("repo-menu", p));
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut page = ui
+            .data(|data| data.get_temp::<(u64, Page)>(id))
+            .filter(|(last, _)| last + 1 == pass)
+            .map(|(_, page)| page)
+            .unwrap_or_default();
+        ui.set_min_width(200.);
+        if !matches!(page, Page::Actions) {
+            let back = ui.button("← Back").clicked();
+            ui.separator();
+            match page {
+                Page::Categories => self.category_menu(ui, &[p.to_owned()]),
+                Page::Location => self.location_menu(ui, p),
+                Page::Removal => self.removal_menu(ui, p),
+                Page::Actions => unreachable!(),
             }
-            if item == "Pull" {
-                ui.separator();
+            if back {
+                page = Page::Actions;
             }
-            if ui.button(item).clicked() {
-                let paths = vec![p.to_owned()];
-                match item {
-                    "Pull" => self.start(paths, false),
-                    "Push" => self.review(paths),
-                    "Commit all" => self.quick(paths, item),
-                    _ => self.open_desk(paths, item),
+        } else {
+            for item in [
+                "Changes",
+                "History",
+                "Branches",
+                "Conflicts",
+                "Pull",
+                "Push",
+                "Commit all",
+            ] {
+                if item == "Conflicts" && !self.has_conflicts(p) {
+                    continue;
                 }
-                ui.close_menu()
+                if item == "Pull" {
+                    ui.separator();
+                }
+                if ui.button(item).clicked() {
+                    let paths = vec![p.to_owned()];
+                    match item {
+                        "Pull" => self.start(paths, false),
+                        "Push" => self.review(paths),
+                        "Commit all" => self.quick(paths, item),
+                        _ => self.open_desk(paths, item),
+                    }
+                    ui.close_menu()
+                }
+            }
+            ui.separator();
+            for (label, next) in [
+                ("Categories…", Page::Categories),
+                ("Open or copy", Page::Location),
+                ("Remove or ignore", Page::Removal),
+            ] {
+                if ui.add(Button::new(label).shortcut_text("›")).clicked() {
+                    page = next;
+                }
             }
         }
-        ui.separator();
-        ui.menu_button("Categories…", |ui| {
-            self.category_menu(ui, &[p.to_owned()])
-        });
-        ui.menu_button("Open or copy", |ui| self.location_menu(ui, p));
-        ui.menu_button("Remove or ignore", |ui| self.removal_menu(ui, p));
+        ui.data_mut(|data| data.insert_temp(id, (pass, page)));
     }
     pub fn has_conflicts(&self, path: &Path) -> bool {
         matches!(self.details.get(path), Some(Ok(info)) if info.conflicts)
@@ -532,12 +567,6 @@ impl Dashboard {
                     } else {
                         &self.status
                     });
-                } else if self.editing {
-                    ui.weak("No matching repositories.");
-                    if ui.button("Show all repositories").clicked() {
-                        self.nav.member_query.clear();
-                        self.nav.members_only = false;
-                    }
                 } else if self.category.is_none() && self.settings.root.is_none() {
                     ui.heading("Add your projects");
                     ui.label(
@@ -554,8 +583,8 @@ impl Dashboard {
                         self.settings.prefs.query.clear();
                         self.persist()
                     }
-                    if self.category.is_some() && ui.button("Edit category members").clicked() {
-                        self.editing = true
+                    if let Some(i) = self.category.filter(|_| ui.button("Edit category members").clicked()) {
+                        self.edit_category(i)
                     }
                 }
             });
@@ -617,12 +646,7 @@ impl Dashboard {
             .show(ui, |ui| {
                 for (index, p) in visible.iter().enumerate() {
                     ui.push_id(p, |ui| {
-                        let set = if self.editing {
-                            &mut self.settings.categories[self.category.unwrap()].members
-                        } else {
-                            &mut self.settings.selected
-                        };
-                        let mut checked = set.contains(p);
+                        let mut checked = self.settings.selected.contains(p);
                         let fill = if checked {
                             ui.visuals().selection.bg_fill.gamma_multiply(0.27)
                         } else if index % 2 == 0 {
@@ -651,16 +675,13 @@ impl Dashboard {
                                         } else {
                                             None
                                         };
-                                        let category = self.editing.then(|| {
-                                            &mut self.settings.categories[self.category.unwrap()]
-                                        });
                                         select_range(
                                             &mut self.settings.selected,
                                             visible,
                                             anchor,
                                             index,
                                             checked,
-                                            category,
+                                            None,
                                         );
                                         self.nav.anchor = Some(p.clone());
                                         dirty = true
@@ -860,6 +881,85 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repo_menu_returns_to_actions_at_right_edge() {
+        for dark in [true, false] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let mut app = Dashboard::default();
+            app.settings.categories.push(Category {
+                name: "Games".into(),
+                ..Default::default()
+            });
+            let mut render = |events| {
+                let frame = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(640., 480.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.menu_button("More", |ui| {
+                                        app.row_menu(ui, Path::new("sample"))
+                                    });
+                                },
+                            );
+                        });
+                    },
+                );
+                frame
+                    .shapes
+                    .into_iter()
+                    .filter_map(|s| match s.shape {
+                        egui::Shape::Text(t) => {
+                            Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for label in [
+                "More",
+                "Categories…",
+                "← Back",
+                "Open or copy",
+                "← Back",
+                "Remove or ignore",
+                "← Back",
+                "Categories…",
+            ] {
+                render(vec![]);
+                let texts = render(vec![]);
+                let pos = texts
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .unwrap_or_else(|| panic!("{label} {texts:?}"))
+                    .1;
+                assert!(pos.x < 640. && pos.y < 480.);
+                let click = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                render(vec![egui::Event::PointerMoved(pos), click(true)]);
+                render(vec![click(false)]);
+            }
+            render(vec![]);
+            assert!(render(vec![]).iter().any(|(name, _)| name == "Games"));
+        }
+    }
     #[test]
     fn range_respects_filtered_order() {
         let paths = ["b", "a", "c"].map(PathBuf::from);

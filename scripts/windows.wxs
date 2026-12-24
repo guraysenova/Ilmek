@@ -2,6 +2,8 @@
 <Package Name="Ilmek" Manufacturer="Ilmek" Version="$(var.Version)" UpgradeCode="87BECDB4-97E6-43B3-AD16-BBB7ACFB4989" Scope="perUser">
 <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version is already installed."/>
 <MediaTemplate EmbedCab="yes"/>
+<Icon Id="Ilmek.exe" SourceFile="assets\ilmek.ico"/>
+<Property Id="ARPPRODUCTICON" Value="Ilmek.exe"/>
 <StandardDirectory Id="LocalAppDataFolder">
 <Directory Id="INSTALLDIR" Name="Ilmek">
 <Component Id="Client" Guid="A7EC3C08-D8A5-40F9-8C3B-1852D4523541">
@@ -9,7 +11,7 @@
 <File Id="IlmekLicense" Source="LICENSE"/>
 <File Id="EframeLicense" Source="vendor\eframe\LICENSE-APACHE"/>
 <File Id="EframeChanges" Source="vendor\eframe\LOCAL-CHANGES.md"/>
-<Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Ilmek" Target="[#ClientExe]" WorkingDirectory="INSTALLDIR"/>
+<Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Ilmek" Target="[#ClientExe]" WorkingDirectory="INSTALLDIR" Icon="Ilmek.exe" IconIndex="0"/>
 <RegistryValue Root="HKCU" Key="Software\Ilmek" Name="Installed" Type="integer" Value="1" KeyPath="yes"/>
 </Component>
 </Directory>

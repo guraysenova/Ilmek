@@ -592,12 +592,9 @@ impl Dashboard {
             return;
         }
         let page = self.desk.page.clone();
-        if page == "Activity" {
-            return;
-        }
         let links = if matches!(page.as_str(), "GitHub browser" | "Accounts") {
             vec![
-                ("GitHub browser", "Repositories"),
+                ("GitHub browser", "Browse & clone"),
                 ("Accounts", "Sign-in & accounts"),
             ]
         } else if page == "Clone / Init" {
@@ -608,7 +605,6 @@ impl Dashboard {
                 ("Automation", "Sync"),
                 ("Schedules", "Schedules"),
                 ("Desktop", "Tray & startup"),
-                ("Activity", "Activity"),
             ]
         };
         ui.horizontal_wrapped(|ui| {
@@ -628,12 +624,11 @@ impl Dashboard {
             "Workspace" => "Manage scan locations, exclusions and preferences.",
             "Automation" => "Decide what runs in the background and which changes need review.",
             "Desktop" => "Customize your workspace, tray and signed updates.",
-            "Activity" => "Search recent operations and export the log for troubleshooting.",
             "GitHub browser" => {
                 "Open a local copy, manage its categories or clone a repository into the folder below."
             }
             "Clone / Init" => {
-                "Choose a source and a new local folder. Leave the URL blank for a new repository."
+                "Choose how to start, then check the destination before confirming."
             }
             _ => "Manage cloud accounts and self-hosted servers.",
         };

@@ -60,6 +60,7 @@ jobs:
           lipo -create target/release/ilmek "target/$other/release/ilmek" -output universal
           lipo universal -verify_arch x86_64 arm64
           sh scripts/package-mac.sh universal
+          cmp assets/ilmek.icns dist/Ilmek.app/Contents/Resources/ilmek.icns
           codesign --verify --strict dist/Ilmek.app
           test "$(plutil -extract CFBundleShortVersionString raw dist/Ilmek.app/Contents/Info.plist)" = "$ILMEK_VERSION"
           hdiutil create -srcfolder "dist/Ilmek.app" -volname "Ilmek" -format UDZO dist/Ilmek-macOS.dmg
@@ -68,12 +69,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y rpm
           sh scripts/package-linux.sh
+          tar -xOf dist/Ilmek-Linux-x64.tar.gz ilmek.svg | cmp assets/ilmek.svg -
           test "$(dpkg-deb -f dist/Ilmek-Linux-x64.deb Version)" = "$ILMEK_VERSION"
           test "$(rpm -qp --queryformat '%{VERSION}' dist/Ilmek-Linux-x64.rpm)" = "$ILMEK_VERSION"
       - if: runner.os == 'Windows'
         run: |
           New-Item -ItemType Directory dist
           Copy-Item target/release/ilmek.exe dist/Ilmek-Windows-x64.exe
+          python scripts/test-exe-icon.py dist/Ilmek-Windows-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path target/release/ilmek.exe, LICENSE, vendor/eframe/LICENSE-APACHE, vendor/eframe/LOCAL-CHANGES.md -DestinationPath dist/Ilmek-Windows-x64.zip
           dotnet tool install --global wix --version 5.0.2
           wix build scripts/windows.wxs -d "Version=$env:ILMEK_VERSION" -arch x64 -o dist/Ilmek-Windows-x64.msi

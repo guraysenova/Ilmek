@@ -589,14 +589,14 @@ impl Dashboard {
         let mut reload = self.rx.is_none() && std::mem::take(&mut self.desk.browser.load);
         let mut refresh = reload;
         let mut switched = false;
+        let previous = self.desk.browser.destination.clone();
+        let compact = ui.available_width() < 600.;
         ui.horizontal_wrapped(|ui| {
-            ui.label("Account");
             switched = self.account_picker(ui);
             if switched {
                 return;
             }
             let b = &mut self.desk.browser;
-            ui.label("Browse");
             let label = if b.manual {
                 "Other owner"
             } else if b.owner.is_empty() {
@@ -606,7 +606,7 @@ impl Dashboard {
             };
             egui::ComboBox::from_id_salt("github-owner")
                 .selected_text(label)
-                .width(220.)
+                .width(165.)
                 .show_ui(ui, |ui| {
                     if ui
                         .selectable_label(!b.manual && b.owner.is_empty(), "My repositories")
@@ -665,6 +665,36 @@ impl Dashboard {
                 refresh = true;
                 reload = true;
             }
+            if !reload && (!b.manual || b.loaded) && self.rx.is_none() && b.failure.is_empty() {
+                ui.weak("Clone into");
+                let path = b.destination.as_ref().or(self.settings.root.as_ref());
+                let text = path
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "Choose folder…".into());
+                if ui
+                    .add_sized(
+                        [if compact { 170. } else { 225. }, 24.],
+                        egui::Button::new(if path.is_some() {
+                            format!("{text}   ·   Change")
+                        } else {
+                            text.clone()
+                        })
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("{text}\nChoose folder…"))
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        b.destination = Some(path);
+                    }
+                }
+                if b.destination.is_some()
+                    && self.settings.root.is_some()
+                    && ui.small_button("Use workspace").clicked()
+                {
+                    b.destination = None;
+                }
+            }
         });
         if switched {
             return;
@@ -698,8 +728,13 @@ impl Dashboard {
         if b.manual && !b.loaded {
             return;
         }
-        let previous = b.destination.clone();
-        let root = self.destination(ui);
+        let root = b.destination.clone().or_else(|| self.settings.root.clone());
+        if root.as_ref().is_some_and(|path| !path.is_dir()) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Folder unavailable. Choose another clone destination.",
+            );
+        }
         if previous != self.desk.browser.destination {
             self.settings.prefs.remember_destination(
                 &self
@@ -843,7 +878,11 @@ impl Dashboard {
             ui.add(
                 egui::TextEdit::singleline(&mut self.desk.search)
                     .hint_text("Search repositories")
-                    .desired_width(195.),
+                    .desired_width(if compact {
+                        155.
+                    } else {
+                        (ui.available_width() - 315.).max(180.)
+                    }),
             );
             ui.selectable_value(&mut b.scope, Scope::All, format!("All  {total}"));
             ui.selectable_value(
@@ -875,60 +914,6 @@ impl Dashboard {
         let hidden = b.checked_local.len() - selected.len()
             + self.desk.remote.values().filter(|v| **v).count()
             - count;
-        ui.horizontal_wrapped(|ui| {
-            if !paths.is_empty() {
-                if ui
-                    .small_button("Select cloned")
-                    .on_hover_text("Check all local copies shown by this filter")
-                    .clicked()
-                {
-                    self.desk.browser.check_paths(&paths, true);
-                }
-                ui.add_enabled_ui(!selected.is_empty(), |ui| {
-                    ui.menu_button(format!("Categories… ({})", selected.len()), |ui| {
-                        self.category_menu(ui, &selected)
-                    })
-                    .response
-                    .on_hover_text("Manage categories for the checked local folders shown here");
-                });
-            }
-            let b = &mut self.desk.browser;
-            if b.scope != Scope::Cloned {
-                if ui.small_button("Select missing").clicked() {
-                    for (repo, checked) in &mut self.desk.remote {
-                        if !b.local.contains_key(&repo.to_ascii_lowercase())
-                            && b.visible(repo, &query)
-                            && folder_name(repo)
-                                .is_some_and(|name| root.is_none_or(|r| !r.join(name).exists()))
-                        {
-                            *checked = true;
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        count > 0,
-                        egui::Button::new(format!("Clone checked ({count})")),
-                    )
-                    .clicked()
-                {
-                    b.single = None;
-                    b.bulk = true;
-                }
-            }
-            if hidden > 0 {
-                ui.weak(format!("{hidden} hidden"))
-                    .on_hover_text("Hidden checks are excluded from both actions.");
-            }
-            if ui.small_button("Clear checks").clicked() {
-                b.checked_local.clear();
-                self.desk
-                    .remote
-                    .values_mut()
-                    .for_each(|checked| *checked = false);
-                b.bulk = false;
-            }
-        });
         let b = &mut self.desk.browser;
         if b.loaded && self.desk.remote.is_empty() {
             ui.weak("No repositories available for this owner.");
@@ -946,7 +931,10 @@ impl Dashboard {
         }
         egui::ScrollArea::vertical()
             .id_salt(("gh-list", &b.owner, b.scope))
-            .max_height((ui.ctx().screen_rect().bottom() - ui.cursor().top() - 30.).max(170.))
+            .max_height(
+                (ui.clip_rect().bottom() - ui.cursor().top() - if compact { 125. } else { 85. })
+                    .max(110.),
+            )
             .show_rows(ui, 28., list.len(), |ui, range| {
                 for (index, (repo, checked)) in list
                     .into_iter()
@@ -957,7 +945,7 @@ impl Dashboard {
                     let Some(name) = folder_name(repo) else {
                         continue;
                     };
-                    ui.push_id(index, |ui| {
+                    ui.push_id((index, repo.as_str()), |ui| {
                         ui.horizontal(|ui| {
                             let copies = b.local.get(&repo.to_ascii_lowercase());
                             if let Some(paths) = copies {
@@ -983,7 +971,15 @@ impl Dashboard {
                             } else {
                                 ui.checkbox(checked, "");
                             }
-                            let width = (ui.available_width() - 310.).clamp(135., 520.);
+                            let width = (ui.available_width()
+                                - if compact {
+                                    132.
+                                } else if reviews {
+                                    315.
+                                } else {
+                                    237.
+                                })
+                            .max(65.);
                             let open = ui
                                 .allocate_ui_with_layout(
                                     egui::vec2(width, 28.),
@@ -1009,33 +1005,75 @@ impl Dashboard {
                                     },
                                 )
                                 .inner;
-                            if reviews && ui.small_button("Reviews").clicked() {
-                                review = Some(repo.clone());
-                            }
-                            let action = if let Some(paths) = copies {
-                                ui.colored_label(
-                                    interface::accent(ui),
-                                    if paths.len() == 1 {
-                                        "Cloned".into()
+                            let collision =
+                                copies.is_none() && root.is_some_and(|r| r.join(name).exists());
+                            if !compact {
+                                ui.allocate_ui(egui::vec2(100., 26.), |ui| {
+                                    ui.set_width(100.);
+                                    if let Some(paths) = copies {
+                                        let status = if paths.len() == 1 {
+                                            "Cloned".into()
+                                        } else {
+                                            format!("{} copies", paths.len())
+                                        };
+                                        ui.colored_label(interface::accent(ui), status)
+                                            .on_hover_text(
+                                                paths
+                                                    .iter()
+                                                    .map(|p| p.display().to_string())
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n"),
+                                            );
+                                    } else if collision {
+                                        ui.colored_label(ui.visuals().warn_fg_color, "Name in use");
                                     } else {
-                                        format!("{} copies", paths.len())
-                                    },
-                                )
-                                .on_hover_text(
-                                    paths
-                                        .iter()
-                                        .map(|p| p.display().to_string())
-                                        .collect::<Vec<_>>()
-                                        .join("\n"),
-                                );
-                                ui.small_button("Open / categories…").clicked()
-                            } else {
-                                let clicked = ui.small_button("Clone…").clicked();
-                                if root.is_some_and(|r| r.join(name).exists()) {
-                                    ui.weak("Name in use");
+                                        ui.weak("Not cloned");
+                                    }
+                                });
+                                if reviews && ui.button("Reviews").clicked() {
+                                    review = Some(repo.clone());
                                 }
-                                clicked
+                            }
+                            let label = if copies.is_some() {
+                                "Open"
+                            } else if compact && collision {
+                                "Rename…"
+                            } else {
+                                "Clone…"
                             };
+                            let action = ui
+                                .add_sized([73., 25.], egui::Button::new(label))
+                                .on_hover_text(if copies.is_some() {
+                                    "Open a local copy or manage categories"
+                                } else if collision {
+                                    "Name in use. Choose a different folder name."
+                                } else {
+                                    "Review clone destination"
+                                })
+                                .clicked();
+                            ui.menu_button("•••", |ui| {
+                                if compact && reviews && ui.button("Reviews").clicked() {
+                                    review = Some(repo.clone());
+                                    ui.close_menu();
+                                }
+                                if ui.button("Copy repository name").clicked() {
+                                    ui.ctx().copy_text(repo.clone());
+                                    ui.close_menu();
+                                }
+                                if let Some(paths) = copies {
+                                    if ui.button("Local copies & categories…").clicked() {
+                                        b.single = Some(repo.clone());
+                                        b.bulk = false;
+                                        ui.close_menu();
+                                    }
+                                    if paths.len() == 1 && ui.button("Copy local path").clicked() {
+                                        ui.ctx().copy_text(
+                                            paths.first().unwrap().display().to_string(),
+                                        );
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
                             if action || open {
                                 b.bulk = false;
                                 b.single = Some(repo.clone());
@@ -1045,6 +1083,79 @@ impl Dashboard {
                     });
                 }
             });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let total_selected = count + selected.len();
+            ui.colored_label(interface::accent(ui), format!("{total_selected} selected"));
+            if !paths.is_empty() {
+                if ui
+                    .small_button("Select cloned")
+                    .on_hover_text("Check all local copies shown by this filter")
+                    .clicked()
+                {
+                    self.desk.browser.check_paths(&paths, true);
+                }
+                if !selected.is_empty() {
+                    ui.menu_button(format!("Categories… ({})", selected.len()), |ui| {
+                        self.category_menu(ui, &selected)
+                    })
+                    .response
+                    .on_hover_text("Manage categories for the checked local folders shown here");
+                }
+            }
+            let b = &mut self.desk.browser;
+            if b.scope != Scope::Cloned {
+                if ui.small_button("Select missing").clicked() {
+                    for (repo, checked) in &mut self.desk.remote {
+                        if !b.local.contains_key(&repo.to_ascii_lowercase())
+                            && b.visible(repo, &query)
+                            && folder_name(repo)
+                                .is_some_and(|name| root.is_none_or(|r| !r.join(name).exists()))
+                        {
+                            *checked = true;
+                        }
+                    }
+                }
+            }
+            if hidden > 0 {
+                ui.weak(format!("{hidden} hidden"))
+                    .on_hover_text("Hidden checks are excluded from both actions.");
+            }
+            if (total_selected + hidden) > 0
+                && ui
+                    .small_button("Clear")
+                    .on_hover_text("Clear all checks, including hidden selections")
+                    .clicked()
+            {
+                b.checked_local.clear();
+                self.desk
+                    .remote
+                    .values_mut()
+                    .for_each(|checked| *checked = false);
+                b.bulk = false;
+            }
+            if count == 0 {
+                return;
+            }
+            let clone_selected = |ui: &mut Ui| {
+                interface::primary(ui, format!("Clone selected ({count})"))
+                    .on_hover_text("Review the selected missing repositories before cloning")
+                    .clicked()
+            };
+            let start = if !compact && ui.available_width() > 180. {
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    clone_selected,
+                )
+                .inner
+            } else {
+                clone_selected(ui)
+            };
+            if start {
+                b.single = None;
+                b.bulk = true;
+            }
+        });
         if let Some(repo) = review {
             self.providers.request = Some(repo);
             ui.ctx().request_repaint();
@@ -1055,6 +1166,33 @@ impl Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_browser_excludes_hidden_checks_from_footer() {
+        let mut app = Dashboard::default();
+        app.desk.page = "GitHub browser".into();
+        app.desk.browser.loaded = true;
+        app.desk.remote.insert("studio/visible".into(), true);
+        app.desk.remote.insert("studio/hidden".into(), true);
+        app.desk.search = "visible".into();
+        let ctx = egui::Context::default();
+        for width in [470., 960.] {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 650.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.hub(ui));
+                },
+            );
+            for expected in ["Clone selected (1)", "1 hidden"] {
+                assert!(frame.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==expected && t.pos.x+t.galley.size().x<=width)),"{width} {expected}");
+            }
+        }
+    }
 
     #[test]
     fn organization_and_repo_lists() {

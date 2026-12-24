@@ -7,6 +7,7 @@
 <meta name="description" content="{{DESCRIPTION}}">
 <link rel="canonical" href="{{BASE}}">
 <link rel="icon" href="ilmek.png">
+<link rel="icon" type="image/svg+xml" href="ilmek.svg">
 <link rel="alternate" type="text/plain" href="llms.txt" title="Ilmek documentation index">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Ilmek — One workspace for your Git repositories">
@@ -20,7 +21,7 @@
 </style>
 </head>
 <body>
-<header><strong><img src="ilmek.png" alt="" width="40" height="40">Ilmek</strong><nav><a href="{{REPO}}/blob/main/docs/user-guide.md">User guide</a><a href="{{REPO}}/blob/main/CONTRIBUTING.md">Contribute</a></nav></header>
+<header><strong>{{LOOP}}Ilmek</strong><nav><a href="{{REPO}}/blob/main/docs/user-guide.md">User guide</a><a href="{{REPO}}/blob/main/CONTRIBUTING.md">Contribute</a></nav></header>
 <main>
 <h1>One workspace for your Git repositories.</h1>
 <p>Ilmek is an open-source Git GUI for macOS, Windows and Linux. Scan a folder, see which projects have changed, and fetch, pull or push them together.</p>

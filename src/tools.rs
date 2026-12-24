@@ -47,7 +47,8 @@ pub struct Extra {
     pub source: PathBuf,
     pub find: String,
     pub selected: String,
-    pub detail: Option<Result<review::Commit, String>>,
+    detail: review::HistoryLoad<review::Commit>,
+    expanded: bool,
     pub login: String,
     pub account: String,
     pub timer: Option<Instant>,
@@ -157,6 +158,82 @@ pub fn gh() -> Command {
         .stdin(Stdio::null());
     c
 }
+// gh auth status --json can exit successfully with no login or an invalid account.
+fn saved_account_status(rows: &str) -> &'static str {
+    let mut any = false;
+    for row in rows.lines().filter(|r| !r.trim().is_empty()) {
+        any = true;
+        let mut fields = row.split('\t');
+        if fields.next().is_some_and(|login| !login.is_empty()) && fields.next() == Some("true") {
+            return match fields.next() {
+                Some("success") => "Signed in to github.com.",
+                Some("timeout") => "GitHub timed out. Check your connection and try again.",
+                Some("refresh_expired") => "GitHub sign-in expired. Choose Browser sign-in.",
+                _ => {
+                    "GitHub could not verify the active account. Check your connection and sign-in."
+                }
+            };
+        }
+    }
+    if any {
+        "No active github.com account. Switch accounts or choose Browser sign-in."
+    } else {
+        "No saved github.com login found. Choose Browser sign-in and finish authorization in your browser."
+    }
+}
+
+fn check_accounts() -> String {
+    let mut cmd = gh();
+    let exe = cmd.get_program().to_string_lossy().into_owned();
+    let var_path = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let config = var_path("GH_CONFIG_DIR")
+        .or_else(|| var_path("XDG_CONFIG_HOME").map(|p| p.join("gh")))
+        .or_else(|| {
+            if cfg!(windows) {
+                var_path("APPDATA").map(|p| p.join("GitHub CLI"))
+            } else {
+                None
+            }
+        })
+        .or_else(|| dirs::home_dir().map(|p| p.join(".config/gh")));
+    let mut lines = vec![format!("CLI · {exe}")];
+    if let Some(dir) = config {
+        lines.push(format!("Config · {}", dir.display()));
+    }
+    let result = cmd
+        .args([
+            "auth",
+            "status",
+            "--hostname",
+            "github.com",
+            "--json",
+            "hosts",
+            "--jq",
+            ".hosts[][] | [.login,.active,.state] | @tsv",
+        ])
+        .output();
+    match result {
+        Ok(out) if out.status.success() => {
+            let rows = String::from_utf8_lossy(&out.stdout);
+            lines.extend(rows.lines().map(|r| r.replace('\t', "  ")));
+            lines.push(saved_account_status(&rows).into());
+        }
+        Ok(_) => lines.push(
+            concat!(
+                "Account check failed. Run gh auth status --hostname github.com ",
+                "in your terminal for details."
+            )
+            .into(),
+        ),
+        Err(e) => lines.push(format!("Could not start GitHub CLI: {e}")),
+    }
+    desk::clean(&lines.join("\n"))
+}
+
 impl Dashboard {
     pub fn workers(&self) -> usize {
         match self.settings.prefs.workers {
@@ -165,9 +242,9 @@ impl Dashboard {
         }
     }
     pub fn accounts(&mut self, ui: &mut egui::Ui) {
-        ui.heading("GitHub accounts");
-        ui.label("Sign in with GitHub CLI and configure Git for github.com HTTPS. GitHub CLI manages credentials and may use its configuration file if no secure store is available.");
-        ui.hyperlink_to("Install GitHub CLI", "https://cli.github.com/");
+        ui.weak("github.com");
+        ui.add_space(6.);
+        ui.separator();
         let mut op = "";
         ui.horizontal_wrapped(|ui| {
             if ui.button("Browser sign-in").clicked() {
@@ -200,6 +277,10 @@ impl Dashboard {
             self.extra.login.clear();
             self.status = "GitHub authentication".into();
             thread::spawn(move || {
+                if op == "status" {
+                    let _ = tx.send(Event::Account(check_accounts()));
+                    return;
+                }
                 let mut cmd = gh();
                 cmd.args(["auth", op, "--hostname", "github.com"]);
                 match op {
@@ -208,14 +289,6 @@ impl Dashboard {
                     }
                     "switch" | "logout" => {
                         cmd.args(["--user", &user]);
-                    }
-                    "status" => {
-                        cmd.args([
-                            "--json",
-                            "hosts",
-                            "--jq",
-                            ".hosts[][] | [.login,.active,.state] | @tsv",
-                        ]);
                     }
                     _ => (),
                 }
@@ -253,11 +326,23 @@ impl Dashboard {
                 ));
             });
         }
+        if !self.extra.login.is_empty() {
+            if self.extra.login.starts_with("CLI · ") {
+                ui.label(self.extra.login.lines().last().unwrap_or_default());
+            } else {
+                ui.monospace(&self.extra.login);
+            }
+        }
+        ui.add_space(6.);
+        ui.collapsing("Connection details", |ui| {
+            if self.extra.login.starts_with("CLI · ") { ui.monospace(&self.extra.login); }
+            ui.weak("GitHub CLI manages credentials and may use its configuration file if no secure store is available.");
+            ui.hyperlink_to("Install GitHub CLI", "https://cli.github.com/");
+        });
         ui.hyperlink_to(
             "Enter device code on GitHub",
             "https://github.com/login/device",
         );
-        ui.monospace(&self.extra.login);
     }
     pub fn graph(&mut self, ui: &mut egui::Ui) {
         let p = self.desk.paths[0].clone();
@@ -322,7 +407,8 @@ impl Dashboard {
                 .any(|v| !v.is_empty());
             e.source = p.clone();
             e.graph.clear();
-            e.detail = None;
+            e.detail = Default::default();
+            e.expanded = false;
             e.selected.clear();
             let mut args = vec![
                 "log".to_string(),
@@ -375,117 +461,197 @@ impl Dashboard {
         if e.selected.is_empty() {
             e.selected = e.graph[0].hash.clone();
         }
-        let colors = [
-            GREEN,
-            Color32::LIGHT_BLUE,
-            Color32::GOLD,
-            Color32::LIGHT_RED,
-            Color32::from_rgb(172, 139, 255),
-        ];
-        let width = e.graph.iter().map(|n| n.lane + 1).max().unwrap_or(1) as f32 * 15. + 25.;
-        egui::ScrollArea::both()
-            .id_salt("commits")
-            .max_height((ui.ctx().screen_rect().height() * 0.25).clamp(145., 320.))
-            .show_rows(ui, 24., e.graph.len(), |ui, range| {
-                for idx in range {
-                    let n = &e.graph[idx];
-                    ui.horizontal(|ui| {
-                        let (r, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 24.), egui::Sense::hover());
-                        let point = |i: usize, y| egui::pos2(r.left() + 10. + i as f32 * 15., y);
-                        let mid = r.center().y;
-                        let top = r.top() - ui.spacing().item_spacing.y * 0.5;
-                        let bottom = r.bottom() + ui.spacing().item_spacing.y * 0.5;
-                        for &(a, b, parent) in &n.edges {
-                            let color = colors[b % colors.len()];
-                            if !parent {
-                                ui.painter()
-                                    .line_segment([point(a, top), point(a, mid)], (2., color));
-                            }
-                            ui.painter()
-                                .line_segment([point(a, mid), point(b, bottom)], (2., color));
-                        }
-                        let col = colors[n.lane % colors.len()];
-                        if idx > 0 && e.graph[idx - 1].edges.iter().any(|edge| edge.1 == n.lane) {
-                            ui.painter()
-                                .line_segment([point(n.lane, top), point(n.lane, mid)], (2., col));
-                        }
-                        ui.painter().circle_filled(point(n.lane, mid), 5., col);
-                        if ui
-                            .selectable_label(
-                                e.selected == n.hash,
-                                format!(
-                                    "{}  {}  {}  {}  {}",
-                                    &n.hash[..8],
-                                    n.date,
-                                    n.author,
-                                    n.refs,
-                                    n.subject
-                                ),
-                            )
-                            .clicked()
-                        {
-                            e.selected = n.hash.clone();
-                            e.detail = None;
-                        }
+        let w = ui.available_width();
+        let wide = w >= 765.;
+        let layout = if wide {
+            egui::Layout::left_to_right(egui::Align::Min)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        let frame = egui::Frame::group(ui.style())
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(8)
+            .inner_margin(10);
+        ui.with_layout(layout, |ui| {
+            if !e.expanded {
+                ui.vertical(|ui| {
+                    ui.set_width(if wide {
+                        (w * 0.36).clamp(270., 445.)
+                    } else {
+                        w
                     });
-                }
-            });
-        ui.horizontal_wrapped(|ui| {
-            ui.monospace(&e.selected[..8]);
-            if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
-                match output(
-                    &p,
-                    &[
-                        "show",
-                        "--no-color",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        &e.selected,
-                    ],
-                ) {
-                    Ok(text) => self.assistant.prepare(&p, false, text),
-                    Err(e) => self.error = e,
-                }
-            }
-            ui.menu_button("Commit actions", |ui| {
-                if ui.button("Copy SHA").clicked() {
-                    ui.close_menu();
-                    ui.ctx().copy_text(e.selected.clone());
-                }
-                if ui.button("Use revision in action").clicked() {
-                    self.pane.extra = true;
-                    ui.close_menu();
-                    self.desk.use_revision(e.selected.clone())
-                }
-            });
-        });
-        match e
-            .detail
-            .get_or_insert_with(|| review::Commit::load(&p, &e.selected))
-        {
-            Ok(commit) => commit.show(ui, &p, &mut self.pane.mode),
-            Err(err) => {
-                ui.colored_label(Color32::LIGHT_RED, err.as_str());
-            }
-        }
-        ui.collapsing("Full commit patch", |ui| {
-            let id = ui.id().with(&e.selected);
-            let patch = ui
-                .data_mut(|d| d.get_temp::<std::sync::Arc<String>>(id))
-                .unwrap_or_else(|| {
-                    let patch = std::sync::Arc::new(
-                        output(&p, &["show", "--no-ext-diff", "--no-textconv", &e.selected])
-                            .unwrap_or_else(|e| e),
-                    );
-                    ui.data_mut(|d| d.insert_temp(id, patch.clone()));
-                    patch
+                    frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong(format!("Commits · {}", e.graph.len()));
+                        let height = if wide {
+                            (ui.ctx().screen_rect().height() - 250.).max(260.)
+                        } else {
+                            158.
+                        };
+                        commit_list(ui, e, height);
+                    });
                 });
-            egui::ScrollArea::both().max_height(220.).show(ui, |ui| {
-                ui.monospace(patch.as_str());
+            }
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(&e.selected[..8]);
+                        if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
+                            match output(
+                                &p,
+                                &[
+                                    "show",
+                                    "--no-color",
+                                    "--no-ext-diff",
+                                    "--no-textconv",
+                                    &e.selected,
+                                ],
+                            ) {
+                                Ok(text) => self.assistant.prepare(&p, false, text),
+                                Err(e) => self.error = e,
+                            }
+                        }
+                        ui.menu_button("Commit actions", |ui| {
+                            if ui.button("Copy SHA").clicked() {
+                                ui.close_menu();
+                                ui.ctx().copy_text(e.selected.clone());
+                            }
+                            if ui.button("Use revision in action").clicked() {
+                                self.pane.extra = true;
+                                ui.close_menu();
+                                self.desk.use_revision(e.selected.clone())
+                            }
+                        });
+                    });
+                    if let Some(node) = e.graph.iter().find(|n| n.hash == e.selected) {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {}  {}",
+                                    node.author, node.date, node.refs
+                                ))
+                                .weak(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&node.refs);
+                    }
+                    let path = p.clone();
+                    let hash = e.selected.clone();
+                    if let Some(commit) =
+                        e.detail.get(ui, move || review::Commit::load(&path, &hash))
+                    {
+                        commit.show(ui, &p, &mut self.pane.mode, &mut e.expanded);
+                    }
+                });
             });
         });
     }
+}
+fn commit_list(ui: &mut egui::Ui, e: &mut Extra, height: f32) {
+    ui.spacing_mut().item_spacing.y = 4.;
+    let colors = [
+        GREEN,
+        Color32::LIGHT_BLUE,
+        Color32::GOLD,
+        Color32::LIGHT_RED,
+        Color32::from_rgb(172, 139, 255),
+    ];
+    let lanes = e.graph.iter().map(|n| n.lane + 1).max().unwrap_or(1);
+    let width = (lanes as f32 * 14. + 11.).min(ui.available_width() * 0.35);
+    egui::ScrollArea::vertical()
+        .id_salt("commits")
+        .max_height(height)
+        .show_rows(ui, 46., e.graph.len(), |ui, range| {
+            for idx in range {
+                let n = &e.graph[idx];
+                let (row, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 46.),
+                    egui::Sense::click(),
+                );
+                let selected = e.selected == n.hash;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        &n.subject,
+                    )
+                });
+                if selected || response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(
+                        row,
+                        5,
+                        if selected {
+                            ui.visuals().selection.bg_fill
+                        } else {
+                            ui.visuals().widgets.hovered.bg_fill
+                        },
+                    );
+                }
+                let r = egui::Rect::from_min_size(row.min, egui::vec2(width, 46.));
+                let painter = ui
+                    .painter()
+                    .with_clip_rect(r.expand2(egui::vec2(0., ui.spacing().item_spacing.y)));
+                let stride = ((width - 12.) / lanes as f32).min(14.);
+                let point = |i: usize, y| egui::pos2(r.left() + 10. + i as f32 * stride, y);
+                let mid = r.center().y;
+                let top = r.top() - ui.spacing().item_spacing.y * 0.5;
+                let bottom = r.bottom() + ui.spacing().item_spacing.y * 0.5;
+                for &(a, b, parent) in &n.edges {
+                    let color = colors[b % colors.len()];
+                    if !parent {
+                        painter.line_segment([point(a, top), point(a, mid)], (2., color));
+                    }
+                    painter.line_segment([point(a, mid), point(b, bottom)], (2., color));
+                }
+                let col = colors[n.lane % colors.len()];
+                if idx > 0 && e.graph[idx - 1].edges.iter().any(|edge| edge.1 == n.lane) {
+                    painter.line_segment([point(n.lane, top), point(n.lane, mid)], (2., col));
+                }
+                painter.circle_filled(point(n.lane, mid), 5., col);
+                let text = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(r.right(), row.top()),
+                    row.max,
+                ));
+                let fg = if selected {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().strong_text_color()
+                };
+                text.text(
+                    egui::pos2(r.right(), row.top() + 5.),
+                    egui::Align2::LEFT_TOP,
+                    &n.subject,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    fg,
+                );
+                text.text(
+                    egui::pos2(r.right(), row.top() + 25.),
+                    egui::Align2::LEFT_TOP,
+                    format!("{} · {} · {}", &n.hash[..8], n.author, n.date),
+                    egui::FontId::proportional(12.),
+                    if selected {
+                        fg
+                    } else {
+                        ui.visuals().text_color()
+                    },
+                );
+                if response
+                    .on_hover_text(format!(
+                        "{}\n{} · {}\n{}",
+                        n.subject, n.author, n.date, n.refs
+                    ))
+                    .clicked()
+                    && !selected
+                {
+                    e.selected = n.hash.clone();
+                    e.detail = Default::default();
+                }
+            }
+        });
 }
 impl Dashboard {
     pub fn automation(&mut self, ui: &mut egui::Ui) {
@@ -707,6 +873,19 @@ self.desk.pending=vec![(p,vec![vec!["dashboard".into(),"rebase".into(),r.head.cl
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_cli_status_requires_a_verified_active_account() {
+        assert!(saved_account_status("").contains("No saved"));
+        assert!(saved_account_status("alice\tfalse\tsuccess").contains("No active"));
+        assert!(saved_account_status("alice\ttrue\terror").contains("could not verify"));
+        assert!(saved_account_status("alice\ttrue\ttimeout").contains("timed out"));
+        assert!(saved_account_status("alice\ttrue\trefresh_expired").contains("expired"));
+        assert!(
+            saved_account_status("alice\tfalse\terror\nbob\ttrue\tsuccess\n")
+                .starts_with("Signed in")
+        );
+    }
+
     #[test]
     fn github_cli_uses_installed_executable_before_path_fallback() {
         let exe = std::env::current_exe().unwrap();

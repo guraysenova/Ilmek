@@ -47,30 +47,12 @@ impl Dashboard {
                 |ui| {
                     ui.set_width(295.);
                     ui.strong(format!("Commit message · {scope}"));
-                    let d = if let Some(i) = self.category {
-                        &mut self.settings.categories[i].defaults
-                    } else {
-                        &mut self.settings.main
-                    };
-                    let title = ui.add(
-                        egui::TextEdit::singleline(&mut d.title)
-                            .hint_text("Commit title")
-                            .desired_width(f32::INFINITY),
-                    );
-                    let body = ui.add(
-                        egui::TextEdit::multiline(&mut d.body)
-                            .desired_rows(3)
-                            .hint_text("Description (optional)")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.weak("Defaults save automatically. Use {repo} for the repository name.");
-                    if title.changed() || body.changed() {
-                        self.persist();
-                    }
+                    self.message_fields(ui);
                 },
             )
             .response
             .on_hover_text("Edit commit defaults for this view");
+            let find = shortcuts::Action::Find.label(&self.settings.prefs);
             let query = &mut self.settings.prefs.query;
             let search = ui
                 .add(
@@ -79,7 +61,7 @@ impl Dashboard {
                         .desired_width((width - 545.).clamp(78., 220.))
                         .margin(egui::Margin::symmetric(8, 6)),
                 )
-                .on_hover_text("Search repositories or branches · Ctrl / Cmd F");
+                .on_hover_text(format!("Search repositories or branches · {find}"));
             if std::mem::take(&mut self.nav.focus) {
                 search.request_focus();
             }
@@ -148,7 +130,10 @@ impl Dashboard {
                         "⛶ Scan"
                     }),
                 )
-                .on_hover_text(format!("Discover and fetch in {scope} · Ctrl / Cmd R"))
+                .on_hover_text(format!(
+                    "Discover and fetch in {scope} · {}",
+                    shortcuts::Action::Refresh.label(&self.settings.prefs)
+                ))
                 .clicked()
             {
                 self.scan_view(true);
@@ -162,13 +147,15 @@ impl Dashboard {
                     "🗀 Folders ▼"
                 },
                 |ui| {
-                    self.folder_menu(ui, &scope);
+                    self.folder_rules(ui, Some(&scope));
                 },
             )
             .response
             .on_hover_text(format!("Folders and ignored folders · {scope}"));
         }
-        if !tiny || self.editing {
+        if self.editing {
+            ui.strong("Category settings");
+        } else if !tiny {
             ui.add(
                 egui::Label::new(
                     RichText::new(&scope)
@@ -181,9 +168,36 @@ impl Dashboard {
         }
     }
 
-    fn folder_menu(&mut self, ui: &mut Ui, scope: &str) {
-        ui.set_width(330.);
-        ui.strong(scope);
+    pub(super) fn message_fields(&mut self, ui: &mut Ui) {
+        let d = if let Some(i) = self.category {
+            &mut self.settings.categories[i].defaults
+        } else {
+            &mut self.settings.main
+        };
+        let title = ui.add(
+            egui::TextEdit::singleline(&mut d.title)
+                .background_color(ui.visuals().faint_bg_color)
+                .hint_text("Commit title")
+                .desired_width(f32::INFINITY),
+        );
+        let body = ui.add(
+            egui::TextEdit::multiline(&mut d.body)
+                .background_color(ui.visuals().faint_bg_color)
+                .desired_rows(3)
+                .hint_text("Description (optional)")
+                .desired_width(f32::INFINITY),
+        );
+        ui.weak("Defaults save automatically. Use {repo} for the repository name.");
+        if title.changed() || body.changed() {
+            self.persist();
+        }
+    }
+
+    pub(super) fn folder_rules(&mut self, ui: &mut Ui, menu: Option<&str>) {
+        if let Some(scope) = menu {
+            ui.set_width(330.);
+            ui.strong(scope);
+        }
         let (folders, ignored) = if let Some(i) = self.category {
             let c = &self.settings.categories[i];
             (c.folders.iter().cloned().collect::<Vec<_>>(), &c.ignored)
@@ -198,18 +212,20 @@ impl Dashboard {
                 &self.settings.ignored,
             )
         };
-        ui.horizontal(|ui| {
-            ui.selectable_value(
-                &mut self.nav.show_ignored,
-                false,
-                format!("Folders ({})", folders.len()),
-            );
-            ui.selectable_value(
-                &mut self.nav.show_ignored,
-                true,
-                format!("Ignored ({})", ignored.len()),
-            );
-        });
+        if menu.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(
+                    &mut self.nav.show_ignored,
+                    false,
+                    format!("Folders ({})", folders.len()),
+                );
+                ui.selectable_value(
+                    &mut self.nav.show_ignored,
+                    true,
+                    format!("Ignored ({})", ignored.len()),
+                );
+            });
+        }
         let skip = self.nav.show_ignored;
         let paths = if skip {
             ignored.iter().cloned().collect()
@@ -228,6 +244,9 @@ impl Dashboard {
         {
             additions = rfd::FileDialog::new().pick_folders().unwrap_or_default();
         }
+        if menu.is_none() && !skip && !paths.is_empty() && ui.button("Scan category").clicked() {
+            self.scan_view(true);
+        }
         ui.weak(match (self.category, skip) {
             (Some(_), true) => "Hidden only in this category.",
             (Some(_), false) => "Unlink keeps existing members. Scan to discover new repositories.",
@@ -236,7 +255,11 @@ impl Dashboard {
         });
         egui::ScrollArea::vertical()
             .id_salt(("folder rules", self.category, skip))
-            .max_height(215.)
+            .max_height(if menu.is_some() {
+                215.
+            } else {
+                ui.available_height()
+            })
             .show(ui, |ui| {
                 for path in &paths {
                     ui.separator();
@@ -286,16 +309,15 @@ impl Dashboard {
                 self.persist();
                 self.check_workspace(!skip, false, BTreeSet::new());
             }
-            ui.close_menu();
+            if menu.is_some() {
+                ui.close_menu();
+            }
             return;
         }
-        if self.category.is_some() {
+        if let Some(i) = self.category.filter(|_| menu.is_some()) {
             ui.separator();
-            if ui.button("Edit category").clicked() {
-                self.nav.member_query.clear();
-                self.nav.members_only = false;
-                self.nav.anchor = None;
-                self.editing = true;
+            if ui.button("Category settings").clicked() {
+                self.edit_category(i);
                 ui.close_menu();
             }
             if ui.button("Clone into category…").clicked() {

@@ -64,6 +64,10 @@ const ITEMS: [(&str, &str); 3] = [
 #[cfg(not(target_os = "linux"))]
 pub struct Native {
     _icon: tray_icon::TrayIcon,
+    #[cfg(windows)]
+    light_taskbar: bool,
+    #[cfg(windows)]
+    checked: Instant,
     filters: Vec<tray_icon::menu::MenuItem>,
     counts: Counts,
 }
@@ -113,10 +117,11 @@ impl Native {
             menu.append(&MenuItem::with_id(id, label, true, None))
                 .map_err(|e| e.to_string())?
         }
-        #[cfg(target_os = "macos")]
-        let pixels = template_pixels();
-        #[cfg(not(target_os = "macos"))]
-        let pixels = icon().rgba;
+        #[cfg(windows)]
+        let light_taskbar = light_taskbar();
+        #[cfg(not(windows))]
+        let light_taskbar = false;
+        let pixels = template_pixels(light_taskbar);
         let icon = Icon::from_rgba(pixels, 128, 128).map_err(|e| e.to_string())?;
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| trigger(&ctx, &ev.id.0)));
         let builder = TrayIconBuilder::new();
@@ -132,11 +137,27 @@ impl Native {
         macos::use_native_menu_tracking(&icon);
         Ok(Self {
             _icon: icon,
+            #[cfg(windows)]
+            light_taskbar,
+            #[cfg(windows)]
+            checked: Instant::now(),
             filters,
             counts,
         })
     }
     fn update_counts(&mut self, counts: Counts) {
+        #[cfg(windows)]
+        if self.checked.elapsed() >= Duration::from_secs(3) {
+            self.checked = Instant::now();
+            let light = light_taskbar();
+            if light != self.light_taskbar {
+                if let Ok(icon) = tray_icon::Icon::from_rgba(template_pixels(light), 128, 128) {
+                    if self._icon.set_icon(Some(icon)).is_ok() {
+                        self.light_taskbar = light;
+                    }
+                }
+            }
+        }
         for (i, (_, label, _)) in FILTERS.iter().enumerate() {
             if self.counts[i] != counts[i] {
                 self.filters[i].set_text(format!("{label} ({})", counts[i]));
@@ -156,7 +177,7 @@ impl ksni::Tray for Linux {
         "Ilmek".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let mut data = icon().rgba;
+        let mut data = template_pixels(self.0.system_theme() == Some(egui::Theme::Light));
         for px in data.chunks_exact_mut(4) {
             px.rotate_right(1)
         }
@@ -398,7 +419,7 @@ impl Dashboard {
         self.editing = false;
         self.nav.selected_only = false;
         self.nav.anchor = None;
-        self.nav.help = false;
+        self.nav.shortcuts = Default::default();
         self.settings.prefs.query.clear();
         self.settings.prefs.filter = filter.into();
         true
@@ -677,14 +698,34 @@ fn category_scope() {
     assert_eq!(icon().rgba.len(), 128 * 128 * 4);
 }
 
-#[cfg(any(test, target_os = "macos"))]
-fn template_pixels() -> Vec<u8> {
-    let mut rgba = include_bytes!("../assets/ilmek.rgba").to_vec();
-    for pixel in rgba.chunks_exact_mut(4) {
-        let alpha = ((pixel[1].saturating_sub(30) as u16 * 255) / 202) as u8;
-        pixel.copy_from_slice(&[255, 255, 255, alpha]);
-    }
-    rgba
+#[cfg(windows)]
+fn light_taskbar() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueA, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut light = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: Both strings are NUL-terminated and the buffer holds one DWORD.
+    let status = unsafe {
+        RegGetValueA(
+            HKEY_CURRENT_USER,
+            c"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+                .as_ptr()
+                .cast(),
+            c"SystemUsesLightTheme".as_ptr().cast(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut light as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == 0 && light != 0
+}
+
+fn template_pixels(light: bool) -> Vec<u8> {
+    let ink = if light { 15 } else { 255 };
+    include_bytes!("../assets/tray.alpha")
+        .iter()
+        .flat_map(|&alpha| [ink, ink, ink, alpha])
+        .collect()
 }
 fn tray_defaults(app: &Dashboard, action: &str) -> Defaults {
     let main = &app.settings.main;
@@ -769,11 +810,31 @@ $toast=[Windows.UI.Notifications.ToastNotification]::new($xml)
 }
 
 #[test]
+fn desktop_flare_has_a_graphite_tile() {
+    let pixels = include_bytes!("../assets/ilmek.rgba");
+    let at = |x: usize, y: usize| &pixels[(128 * y + x) * 4..(128 * y + x + 1) * 4];
+    assert_eq!(at(0, 0)[3], 0);
+    assert_eq!(at(64, 64)[3], 255);
+    assert!(at(64, 44)[0] < 60);
+    assert!(at(64, 25)[0] > 240 && at(64, 25)[1] > 110);
+    assert!(at(90, 97)[0] > 240 && at(90, 97)[1] < 65);
+}
+
+#[test]
 fn monochrome_menu_icon() {
-    let rgba = template_pixels();
+    let rgba = template_pixels(false);
+    let dark = template_pixels(true);
+    assert!(rgba
+        .chunks_exact(4)
+        .zip(dark.chunks_exact(4))
+        .all(|(a, b)| a[3] == b[3] && b[..3] == [15; 3]));
     assert!(rgba.chunks_exact(4).all(|p| p[0..3] == [255, 255, 255]));
     assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
     assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
+    let alpha = |x: usize, y: usize| rgba[(y * 128 + x) * 4 + 3];
+    assert_eq!(alpha(64, 39), 0); // Open center of the loop.
+    assert_eq!(alpha(36, 100), 255);
+    assert_eq!(alpha(92, 100), 255);
     assert_ne!(rgba, icon().rgba)
 }
 #[test]

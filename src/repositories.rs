@@ -121,6 +121,38 @@ impl Dashboard {
         let query = prefs.query.to_lowercase();
         let mut delete = None;
         let mut shown = false;
+        let mut trust_path = None;
+        let visible: Vec<_> = self
+            .unavailable
+            .iter()
+            .filter_map(|(path, reason)| {
+                if self
+                    .category
+                    .is_some_and(|i| !self.settings.categories[i].includes(path))
+                    || (self.nav.selected_only && !self.settings.selected.contains(path))
+                    || !desk::matches_filter(
+                        &prefs.filter,
+                        None,
+                        prefs.favorites.contains(path),
+                        true,
+                    )
+                    || !query
+                        .split_whitespace()
+                        .all(|term| path.to_string_lossy().to_lowercase().contains(term))
+                {
+                    None
+                } else {
+                    Some((path, reason))
+                }
+            })
+            .collect();
+        let bulk = trust::bulk_button(
+            ui,
+            visible
+                .iter()
+                .filter_map(|(p, r)| (r.as_str() == OWNERSHIP).then_some(*p)),
+            ready,
+        );
         let height = if self.repos.is_empty() {
             ui.available_height()
         } else {
@@ -131,23 +163,7 @@ impl Dashboard {
             .max_height(height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (path, reason) in &self.unavailable {
-                    if self
-                        .category
-                        .is_some_and(|i| !self.settings.categories[i].includes(path))
-                        || (self.nav.selected_only && !self.settings.selected.contains(path))
-                        || !desk::matches_filter(
-                            &prefs.filter,
-                            None,
-                            prefs.favorites.contains(path),
-                            true,
-                        )
-                        || !query
-                            .split_whitespace()
-                            .all(|term| path.to_string_lossy().to_lowercase().contains(term))
-                    {
-                        continue;
-                    }
+                for (path, reason) in visible {
                     shown = true;
                     ui.horizontal(|ui| {
                         if ui
@@ -167,11 +183,19 @@ impl Dashboard {
                             )
                             .on_disabled_hover_text(path.display().to_string());
                             ui.add(egui::Label::new(egui::RichText::new(reason).weak()).wrap());
+                            if trust::button(ui, reason, ready) {
+                                trust_path = Some(path.clone());
+                            }
                         });
                     });
                     ui.separator();
                 }
             });
+        if let Some(paths) = bulk {
+            self.request_trust_paths(paths);
+        } else if let Some(path) = trust_path {
+            self.request_trust(path);
+        }
         if let Some(path) = delete {
             self.delete_saved_entry(&path);
             self.persist();
@@ -424,7 +448,7 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("local")).unwrap(), "untouched");
         app.refresh(false);
         let events: Vec<_> = app.rx.take().unwrap().into_iter().collect();
-        assert!(events.iter().any(|e|matches!(e,Event::Found(paths,_) if paths.contains(&writer)&&paths.contains(&missing))));
+        assert!(events.iter().any(|e|matches!(e,Event::Found(paths,_,_) if paths.contains(&writer)&&paths.contains(&missing))));
         fs::create_dir(&missing).unwrap();
         fs::write(missing.join("keep"), "safe").unwrap();
         app.delete_saved_entry(&missing);

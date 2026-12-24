@@ -543,8 +543,15 @@ mod tests {
                     "
 ",
                 );
-            for tab in ["Changes", "History", "Branches", "Sync"] {
-                assert!(labels.contains(tab), "{labels}");
+            if width < 925. {
+                assert!(
+                    labels.contains(&format!("{}  ▾", app.desk.page)),
+                    "{labels}"
+                );
+            } else {
+                for tab in ["Changes", "History", "Branches", "Sync"] {
+                    assert!(labels.contains(tab), "{labels}");
+                }
             }
             labels
         };

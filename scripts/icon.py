@@ -6,28 +6,65 @@ def chunk(tag,data):
  return pack('>I',len(data))+tag+data+pack('>I',crc32(tag+data))
 from math import hypot, sqrt
 
-# A continuous loop over two commit nodes. The underpass breaks at the crossover.
-def draw(n,mac=False):
- scale=64/(n*(0.8 if mac else 1))
- buf=bytearray()
- def coverage(distance):
-  return max(0,min(1,0.5-distance/scale))
- for j in range(n):
-  y=(j+.5-n/2)*scale+32
-  for i in range(n):
-   x=(i+.5-n/2)*scale
-   tile=hypot(max(0,abs(x)-17),max(0,abs(y-32)-17))-15
-   # Signed distance to a 270 degree arc and its tangent tails.
-   arc=abs(hypot(x,y-21)-15/sqrt(2)) if y-21<=abs(x) else hypot(abs(x)-7.5,y-28.5)
-   along=(y-36+x)/sqrt(2)
-   across=(y-36-x)/sqrt(2)
-   over=hypot(across,max(0,-15/sqrt(2)-along,along-14*sqrt(2)))
-   under=hypot(along,max(0,-15/sqrt(2)-across,across-14*sqrt(2)))
-   thread=min(arc-3.1,over-3.1,max(under-3.1,5.8-over),hypot(abs(x)-14,y-50)-5)
-   t=coverage(thread)
-   buf.extend((round(19+85*t),round(30+202*t),round(46+139*t),round(255*coverage(tile))))
- if n==128:Path('assets/ilmek-mac.rgba' if mac else 'assets/ilmek.rgba').write_bytes(buf)
- return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',pack('>IIBBBBB',n,n,8,6,0,0,0))+chunk(b'IDAT',compress(b''.join(b'\0'+buf[i:i+n*4] for i in range(0,len(buf),n*4))))+chunk(b'IEND',b'')
+# Match the SVG's large counterclockwise arc and round-ended line segments.
+def distance(x, y):
+    h = sqrt(69)
+    dy = y - (23 - h)
+    arc = abs(hypot(x, dy) - 13) if 10 * dy <= abs(x) * h else hypot(abs(x) - 10, y - 23)
+    def segment(start, end, length):
+        t = max(0, min(length, (start + end) / 2))
+        return hypot(start - t, end - t)
+    over = segment(x + 10, y - 23, 28)
+    under = segment(x + 18, 51 - y, 10)
+    return min(min(arc, over, under) - 4, hypot(abs(x) - 18, y - 51) - 7)
+
+
+def coverage(distance, scale):
+    return max(0, min(1, 0.5 - distance / scale))
+
+
+def masks():
+    # The original, narrower menu-bar loop has its own transparent mask.
+    loop, tray = bytearray(), bytearray()
+    for j in range(128):
+        for i in range(128):
+            x, y = (i - 63.5) / 2, (j + .5) / 2
+            arc = (abs(hypot(x, y - 21) - 15 / sqrt(2)) if y - 21 <= abs(x)
+                   else hypot(abs(x) - 7.5, y - 28.5))
+            a, b = (y - 36 + x) / sqrt(2), (y - 36 - x) / sqrt(2)
+            def tail(u, v):
+                return hypot(v, max(0, -15 / sqrt(2) - u, u - 14 * sqrt(2)))
+            over = tail(a, b)
+            d = min(arc - 3.1, over - 3.1, max(tail(b, a) - 3.1, 5.8 - over),
+                    hypot(abs(x) - 14, y - 50) - 5)
+            tray.append(round(255 * coverage(d, .5)))
+            scale = 68 / 128
+            ink = distance((i - 63.5) * scale, (j - 63.5) * scale + 28)
+            loop.extend((255, 255, 255, round(255 * coverage(ink, scale))))
+    Path('assets/tray.alpha').write_bytes(tray)
+    Path('assets/loop.rgba').write_bytes(loop)
+
+
+def draw(n, mac=False):
+    scale = 88 / (n * (0.8 if mac else 1))
+    buf = bytearray()
+    for j in range(n):
+        y = (j + .5 - n / 2) * scale
+        for i in range(n):
+            x = (i + .5 - n / 2) * scale
+            tile = hypot(max(0, abs(x) - 23), max(0, abs(y) - 23)) - 21
+            ink = coverage(distance(x, y + 28), scale)
+            # Project onto the two gradient axes in ilmek.svg.
+            t = min(1, max(0, ((x + 22) * .45 + y + 44) / (88 * (1 + .45**2))))
+            f = min(1, max(0, ((x + 14) * 22 + (y + 28) * 57) / (22**2 + 57**2)))
+            graphite = (53 - 37*t, 48 - 34*t, 54 - 35*t)
+            flare = (255 - 10*f, 147 - 118*f, 65 + 17*f)
+            buf.extend(round(a + (b - a)*ink) for a, b in zip(graphite, flare))
+            buf.append(round(255 * coverage(tile, scale)))
+    if n == 128:
+        Path('assets/ilmek-mac.rgba' if mac else 'assets/ilmek.rgba').write_bytes(buf)
+    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',pack('>IIBBBBB',n,n,8,6,0,0,0))+chunk(b'IDAT',compress(b''.join(b'\0'+buf[i:i+n*4] for i in range(0,len(buf),n*4))))+chunk(b'IEND',b'')
+masks()
 png={n:draw(n) for n in [16,32,48,64,128,256,512,1024]}
 Path('assets/ilmek.png').write_bytes(png[128])
 icons=[16,32,48,64,128,256]
