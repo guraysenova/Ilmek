@@ -336,6 +336,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ilmek-trust-{}", std::process::id()));
         if std::env::var_os("ILMEK_TRUST_FIXTURE").is_none() {
             fs::create_dir(&root).unwrap();
+            // Match the child's getcwd() when TMPDIR goes through a symlink
+            // (notably /var -> /private/var on macOS).
+            #[cfg(unix)]
+            let root = root.canonicalize().unwrap();
             let config = root.join("isolated.gitconfig");
             let project = root.join("project with spaces");
             let sibling = root.join("other");
