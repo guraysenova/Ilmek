@@ -5,12 +5,11 @@
   <linearGradient id="tile" x1="25%" y1="0%" x2="70%" y2="100%"><stop stop-color="#353036"/><stop offset="1" stop-color="#100E13"/></linearGradient>
 </defs>
 <rect x="0" y="0" width="88" height="88" rx="21" fill="url(#tile)"/>
-<svg x="10" y="10" width="68" height="68" viewBox="-2 -6 68 68"><g stroke-linecap="round">
+  <g transform="translate(12 16)" stroke-linecap="round">
     <g stroke="url(#loop)" fill="url(#loop)">
       <path fill="none" stroke-width="8" d="M14 51L24 41 M40 25L42 23A13 13 0 1 0 22 23L50 51"/>
       <circle cx="14" cy="51" r="7" stroke="none"/>
       <circle cx="50" cy="51" r="7" stroke="none"/>
     </g>
   </g>
-</svg>
 </svg>

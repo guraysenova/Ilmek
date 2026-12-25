@@ -748,6 +748,31 @@ impl Dashboard {
                                         card.clone()
                                     }
                                 }
+                                if st.topic == "Actions"
+                                    && matches!(
+                                        state,
+                                        "cancelled"
+                                            | "failure"
+                                            | "timed_out"
+                                            | "action_required"
+                                            | "startup_failure"
+                                    )
+                                    && row["databaseId"].is_u64()
+                                    && ui
+                                        .small_button("Retry run…")
+                                        .on_hover_text(
+                                            "Review a full rerun, including cancelled jobs",
+                                        )
+                                        .clicked()
+                                {
+                                    if self.desk.paths.len() > 1 {
+                                        chosen = Some(PathBuf::from(get("_repo")));
+                                    }
+                                    self.desk.values.insert("Number".into(), id.clone());
+                                    self.desk.action = "gh run rerun {Number}".into();
+                                    self.desk.search.clear();
+                                    self.pane.extra = true;
+                                }
                                 if get("url").starts_with("https://github.com/") {
                                     ui.hyperlink_to("Open ↗", get("url"));
                                 }

@@ -48,3 +48,19 @@ Choose **Reviews** on a browser row. In a local repository, **Hosting** opens re
 - If a repository is visible but Git cannot clone it, check your Git credential helper or SSH key for the displayed host. For two accounts on the same service, use separate SSH aliases or a credential helper configured to distinguish the accounts.
 
 [User guide](user-guide.md) · [Project overview](../README.md)
+
+## Release and build support
+
+[Create a release](user-guide.md#create-a-release) works with any Git checkout. Select the account that matches the origin for hosted features. Git push authentication is independent of the API account. The workspace uses the current branch and a single matching fetch and push URL for origin. No token is stored with release state.
+
+| Provider | Hosted releases | Monitoring and retry |
+| --- | --- | --- |
+| GitHub and GitHub Enterprise | Create drafts, update or publish a draft, publish a new release, review assets | Actions runs, retry an entire run or retry failed jobs |
+| GitLab | Create a release directly for a pushed tag | Pipelines and retry of failed or cancelled jobs |
+| Gitea, Forgejo and Codeberg | Draft and published releases when supported by the server | Actions listing and rerun on servers exposing those endpoints |
+| Azure DevOps | Git tags | Azure builds, queue the definition again at the original branch and revision |
+| Bitbucket Cloud | Git tags | Pipelines, start another build for the original target |
+| Bitbucket Data Center | Git tags | Linked build status for the commit, retry through the connected CI system |
+| Generic Git or local-only | Git tags | Use the external CI system if one is configured |
+
+Ilmek reads recent runs and releases. Older builds, external CI, workflows without a matching ref, and inaccessible or disabled APIs may be absent. Azure and Bitbucket replacement runs do not replay private variables or interactive parameters. Check the original provider for customized runs. CI permissions and release write permissions are required separately. A rerun can deploy code or trigger other automation.

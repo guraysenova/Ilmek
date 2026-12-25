@@ -1,5 +1,6 @@
 """Render Ilmek's loop and commit nodes into native icon resources."""
 from pathlib import Path
+import sys
 from struct import pack
 from zlib import compress,crc32
 def chunk(tag,data):
@@ -64,6 +65,15 @@ def draw(n, mac=False):
     if n == 128:
         Path('assets/ilmek-mac.rgba' if mac else 'assets/ilmek.rgba').write_bytes(buf)
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',pack('>IIBBBBB',n,n,8,6,0,0,0))+chunk(b'IDAT',compress(b''.join(b'\0'+buf[i:i+n*4] for i in range(0,len(buf),n*4))))+chunk(b'IEND',b'')
+if len(sys.argv) == 3 and sys.argv[1] == '--linux':
+    for n in (16, 24, 32, 48, 64, 128, 256, 512):
+        folder = Path(sys.argv[2]) / f'{n}x{n}' / 'apps'
+        folder.mkdir(parents=True, exist_ok=True)
+        # Reuse the exact window and AppImage PNGs without rewriting assets.
+        source = {128: 'assets/ilmek.png', 512: 'assets/ilmek-512.png'}.get(n)
+        (folder / 'ilmek.png').write_bytes(Path(source).read_bytes() if source else draw(n))
+    sys.exit(0)
+
 masks()
 png={n:draw(n) for n in [16,32,48,64,128,256,512,1024]}
 Path('assets/ilmek.png').write_bytes(png[128])

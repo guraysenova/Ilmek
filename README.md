@@ -19,13 +19,12 @@ Ilmek is an open-source desktop Git client for macOS, Windows and Linux, built w
 
 ![Ilmek workspace with the shared toolbar, three sidebar categories and three of ten sample repositories checked for a batch action](docs/images/workspace.png)
 
-## New in v0.1.5
+## New in v0.1.6
 
-- **Inspect sprites in Changes and History.** Turn on **Pixel perfect** next to the zoom slider to keep edges sharp. The setting follows you between previews until you close Ilmek.
-- **Review past commits.** Select a commit in the graph, filter its files and expand a text or image comparison. The repository sidebar folds into a menu in narrow windows.
-- **Manage categories.** Scan folders directly into a category, choose which blocked repositories to trust and review the selection before confirming.
-- **Customize shortcuts.** Open Settings to rebind keys or review Activity. Account setup, cloning and workflow runs have updated layouts.
-- **Recognize Ilmek across themes.** The loop follows the theme in the app and on the website. Desktop packages use the new full-color icon.
+- **Create a release from Ilmek.** Open Releases → + Create release to review version edits, write release notes, and push the branch and annotated tag together. Choose tag-only mode for projects that manage versions separately.
+- **Retry interrupted builds.** Monitor release builds and retry a cancelled run without pushing another tag. GitHub also supports retrying just the failed jobs. Hosted features vary by provider.
+- **Find Pull and Push beside Fetch all.** Both buttons now have wider click targets and visible labels. Push still opens a review for the repositories shown. One menu now opens the additional GitHub release commands.
+- **Repair Linux launcher icons.** In Settings → Tray & startup, install or refresh the application launcher for your account. AppImage shortcuts point to the original executable and a persistent icon. Linux packages include eight PNG sizes.
 
 <details>
 <summary>See all six built-in themes in Appearance</summary>
@@ -76,6 +75,12 @@ In **Branches**, select a branch to see what a merge would bring into your curre
 In **History**, search commit messages or filter the graph by author, date or branch. Select a commit and a changed file to compare text or sprites with the parent revision. **Expand preview** gives the comparison more room.
 
 ![History comparing two versions of a transparent sprite beside the commit graph](docs/images/history.png)
+
+### Create a release
+
+Open **Releases → + Create release** in a repository to preview version edits, write release notes, and push a branch and annotated tag together. Follow builds, retry a cancelled run, and review the draft before publishing. See the [release guide](docs/user-guide.md#create-a-release) and [provider support](docs/providers.md#release-and-build-support).
+
+![Release workspace with changelog editing and a side-by-side preview](docs/images/release-workspace.png)
 
 ## Current limitations
 

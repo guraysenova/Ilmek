@@ -12,18 +12,21 @@ Name=Ilmek
 Type=Application
 Exec=ilmek
 Icon=ilmek
+StartupWMClass=ilmek
 Categories=Development;RevisionControl;
 Comment=Manage multiple Git repositories and review changes
 Keywords=Git;GitHub;GitLab;repositories;version control;
 END
 mkdir -p "$stage/usr/share/icons/hicolor/scalable/apps"
 cp assets/ilmek.svg "$stage/usr/share/icons/hicolor/scalable/apps/ilmek.svg"
+python3 scripts/icon.py --linux "$stage/usr/share/icons/hicolor"
 install -d "$stage/usr/share/doc/ilmek"
 cp LICENSE vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$stage/usr/share/doc/ilmek/"
 tar -czf dist/Ilmek-Linux-x64.tar.gz -C "$stage/usr/bin" ilmek \
     -C "$stage/usr/share/doc/ilmek" LICENSE LICENSE-APACHE LOCAL-CHANGES.md \
     -C "$stage/usr/share/applications" ilmek.desktop \
-    -C "$stage/usr/share/icons/hicolor/scalable/apps" ilmek.svg
+    -C "$stage/usr/share/icons/hicolor/scalable/apps" ilmek.svg \
+    -C "$stage/usr/share/icons/hicolor/512x512/apps" ilmek.png
 mkdir "$stage/DEBIAN"
 cat > "$stage/DEBIAN/control" <<END
 Package: ilmek
@@ -52,6 +55,7 @@ cp -R "$stage/usr" %{buildroot}/
 /usr/bin/ilmek
 /usr/share/applications/ilmek.desktop
 /usr/share/icons/hicolor/scalable/apps/ilmek.svg
+/usr/share/icons/hicolor/*/apps/ilmek.png
 END
 rpmbuild -bb "$HOME/rpmbuild/SPECS/ilmek.spec"
 cp "$HOME"/rpmbuild/RPMS/x86_64/ilmek-"$version"-*.rpm dist/Ilmek-Linux-x64.rpm

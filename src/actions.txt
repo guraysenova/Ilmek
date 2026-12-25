@@ -129,6 +129,7 @@ Issues|Branch for issue|gh issue develop {Number} --checkout
 Actions|Runs|gh run list
 Actions|Failed logs|gh run view {Number} --log-failed
 Actions|Retry failed|gh run rerun {Number} --failed
+Actions|Retry entire run|gh run rerun {Number}
 Actions|Workflows|gh workflow list
 Actions|Trigger workflow|gh workflow run {Workflow}
 Actions|Download artifacts|gh run download {Number} --dir {Directory}

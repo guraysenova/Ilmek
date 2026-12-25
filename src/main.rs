@@ -10,6 +10,7 @@ mod interface;
 mod library;
 mod mcp;
 mod providers;
+mod release;
 mod repositories;
 mod review;
 mod shortcuts;
@@ -435,6 +436,7 @@ fn show_status(ui: &mut egui::Ui, status: Option<&Result<RepoStatus, String>>) {
 }
 
 enum Event {
+    Release(Box<release::State>),
     TrustPreview(Result<trust::Review, String>),
     Trusted(trust::Outcome),
     DeletePreview(Result<repositories::Preview, String>),
@@ -460,6 +462,7 @@ enum Event {
 }
 #[derive(Default)]
 struct Dashboard {
+    release: release::State,
     deletion: Option<repositories::Preview>,
     trust: Option<trust::Review>,
     providers: providers::Session,
@@ -747,6 +750,7 @@ impl Dashboard {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Some(rx) = &self.rx {
             match rx.try_recv() {
+                Ok(Event::Release(state)) => self.release_finished(*state),
                 Ok(Event::TrustPreview(result)) => {
                     self.status.clear();
                     match result {
@@ -1319,10 +1323,14 @@ fn main() -> eframe::Result<()> {
         .options
         .configure_tray(hidden || app.studio.login);
     app.start_workspace();
+    let viewport = egui::ViewportBuilder::default();
+    // Match ilmek.desktop on Wayland and WM_CLASS on X11, including AppRun.
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id("ilmek");
     eframe::run_native(
         "Ilmek",
         eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
+            viewport: viewport
                 .with_visible(!hidden)
                 .with_active(!hidden)
                 .with_icon(crate::tray::icon())

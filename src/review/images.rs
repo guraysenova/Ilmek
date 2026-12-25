@@ -286,7 +286,9 @@ mod tests {
                 } else {
                     "Expand preview"
                 }));
-                if labels.contains(&"Fit") {
+                // Fit appears before the two Git readers have released the checkout.
+                if labels.iter().filter(|s| **s == "4 × 2 px").count() == 2 {
+                    assert!(labels.contains(&"Fit"));
                     assert!(labels.iter().any(|s| s.contains("Parent ·")));
                     assert!(labels.iter().any(|s| s.contains("Commit ·")));
                     break;

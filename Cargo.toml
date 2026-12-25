@@ -1,6 +1,6 @@
 [package]
 name = "ilmek"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 
 description = "Cross-platform Git GUI for managing multiple repositories, batch sync, branch comparison, code review and automation"
@@ -15,11 +15,14 @@ image = { version="0.25.10", default-features=false, features=["png","jpeg","gif
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = "0.15"
 serde = {version="1", features=["derive"]}
-serde_json = "1"
+serde_json = {version="1", features=["raw_value"]}
 dirs = "6"
 url = "2"
 percent-encoding = "2"
 semver = "1"
+toml_edit = "0.25"
+sha2 = "0.10"
+tempfile = "3"
 minisign-verify = "0.2"
 self-replace = "1"
 chrono = "0.4"

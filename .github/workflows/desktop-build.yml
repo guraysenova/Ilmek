@@ -70,6 +70,20 @@ jobs:
           sudo apt-get install -y rpm
           sh scripts/package-linux.sh
           tar -xOf dist/Ilmek-Linux-x64.tar.gz ilmek.svg | cmp assets/ilmek.svg -
+          tar -xOf dist/Ilmek-Linux-x64.tar.gz ilmek.png | cmp assets/ilmek-512.png -
+          dpkg-deb -x dist/Ilmek-Linux-x64.deb "$RUNNER_TEMP/ilmek-deb"
+          rpm -qpl dist/Ilmek-Linux-x64.rpm > "$RUNNER_TEMP/ilmek-rpm-files"
+          dist/Ilmek-Linux-x64.AppImage --appimage-extract
+          cmp assets/ilmek-512.png squashfs-root/.DirIcon
+          cmp squashfs-root/ilmek.desktop squashfs-root/usr/share/applications/ilmek.desktop
+          grep -Fx 'Icon=ilmek' squashfs-root/ilmek.desktop
+          grep -Fx 'StartupWMClass=ilmek' squashfs-root/ilmek.desktop
+          for size in 16 24 32 48 64 128 256 512; do
+            icon="usr/share/icons/hicolor/${size}x${size}/apps/ilmek.png"
+            test -s "squashfs-root/$icon"
+            cmp "squashfs-root/$icon" "$RUNNER_TEMP/ilmek-deb/$icon"
+            grep -Fx "/$icon" "$RUNNER_TEMP/ilmek-rpm-files"
+          done
           test "$(dpkg-deb -f dist/Ilmek-Linux-x64.deb Version)" = "$ILMEK_VERSION"
           test "$(rpm -qp --queryformat '%{VERSION}' dist/Ilmek-Linux-x64.rpm)" = "$ILMEK_VERSION"
       - if: runner.os == 'Windows'

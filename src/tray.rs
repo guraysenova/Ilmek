@@ -561,6 +561,22 @@ impl Dashboard {
         }
     }
     pub fn desktop(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "linux")]
+        {
+            ui.strong("Application launcher");
+            ui.small("Keep Ilmek in a permanent location. Install the menu entry and icon for your account, or refresh them after moving the app.");
+            if ui.button("Install or repair launcher").clicked() {
+                match startup::install_launcher() {
+                    Ok(()) => {
+                        self.status =
+                            "Launcher installed. Re-pin Ilmek from the application menu if needed."
+                                .into()
+                    }
+                    Err(e) => self.error = format!("Could not install launcher · {e}"),
+                }
+            }
+            ui.separator();
+        }
         ui.strong("Window behavior");
         let o = &mut self.settings.prefs.options;
         let mut dirty = ui

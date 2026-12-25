@@ -22,6 +22,7 @@ enum Kind {
     Generic,
 }
 use Kind::*;
+pub mod releases;
 const KINDS: [Kind; 10] = [
     Github, Enterprise, Gitlab, Bitbucket, DataCenter, Azure, Gitea, Forgejo, Codeberg, Generic,
 ];
@@ -370,11 +371,23 @@ impl Client {
         Ok(data)
     }
     fn get(&self, endpoint: &str, post: Option<&str>) -> Result<Value> {
+        self.request(endpoint, if post.is_some() { "POST" } else { "GET" }, post)
+    }
+    fn request(&self, endpoint: &str, method: &str, post: Option<&str>) -> Result<Value> {
         if self.cli {
             let mut cmd = tools::github_cli();
             cmd.env("GH_PROMPT_DISABLED", "1");
             cmd.args(["api", "--hostname", "github.com", endpoint]);
-            return json_response(command(&mut cmd, None)?);
+            cmd.args(["--method", method]);
+            if post.is_some() {
+                cmd.args(["--input", "-"]);
+            }
+            let body = command(&mut cmd, post.map(str::to_owned))?;
+            return if body.trim().is_empty() {
+                Ok(Value::Null)
+            } else {
+                json_response(body)
+            };
         }
         let mut cmd = Command::new("curl");
         // Windows Schannel ignores CURL_CA_BUNDLE. Trust only the test fixture's
@@ -400,10 +413,12 @@ impl Client {
             "--config",
             "-",
         ]);
+        cmd.args(["--request", method]);
         let raw = command(&mut cmd, Some(self.config(endpoint, post)?))?;
         let (body, status) = raw.rsplit_once('\n').ok_or("No response from server.")?;
         match status {
-            "200" | "201" => json_response(body.into()),
+            "200" | "201" | "202" | "204" if body.trim().is_empty() => Ok(Value::Null),
+            "200" | "201" | "202" => json_response(body.into()),
             "401" | "403" => Err(format!(
                 "Access denied ({status}). Check the token, permissions and rate limits."
             )),
@@ -1801,6 +1816,7 @@ fn local_https_transport() {
         format!("{base}/studio/app.git")
     );
     assert_eq!(c.reviews("studio/app", false).unwrap()[0].title, "Example");
+    releases::local_release_transport(&base);
     c.profile.kind = Azure;
     c.profile.base = format!("{base}/team");
     assert_eq!(c.reviews("Project/app", true).unwrap()[0].title, "Task");

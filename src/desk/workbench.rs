@@ -43,7 +43,7 @@ fn title(key: &str) -> &str {
 }
 
 impl Dashboard {
-    pub(super) fn workbench_page(&mut self, page: String) {
+    pub(crate) fn workbench_page(&mut self, page: String) {
         if page != self.desk.page {
             self.providers.clear_review();
             self.desk.page = page;
@@ -67,7 +67,10 @@ impl Dashboard {
             ui.add_space(6.);
             ui.weak(RichText::new(group.to_uppercase()).size(11.).strong());
             for &(key, label, mark) in items {
-                if group == "Hosting" && provider && key != "Reviews" {
+                if group == "Hosting"
+                    && provider
+                    && !matches!(key, "Reviews" | "Releases" | "Actions")
+                {
                     continue;
                 }
                 let active = self.desk.page == key;

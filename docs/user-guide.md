@@ -17,6 +17,8 @@ Choose or drop a trusted parent folder and use the sidebar to jump to local chan
 
 Install Git on PATH and configure your credentials and upstream branches before using the app. On Linux use a graphical desktop with OpenGL and an XDG file chooser portal.
 
+**Linux application menu.** For an AppImage or unpacked binary, move the executable to its permanent location, open it and choose **Settings → Tray & startup → Install or repair launcher**. Ilmek saves a per-user menu entry and a PNG outside the temporary AppImage mount. Run the repair again if you move or rename the file. If an older shortcut still has a generic icon, unpin it and pin Ilmek from the application menu. DEB and RPM packages install their own system-wide menu entries. If another tool manages your launcher, refresh it there to avoid duplicates.
+
 Choose a **trusted** folder. Git commands may run repository hooks or credential helpers. The app scans the root and nested folders, including hidden directories, worktrees and initialized submodules. It skips symlinked directories, Git metadata and bare repositories. Choosing a folder or applying workspace discovery settings starts a scan. Scheduled and focus checks only revisit saved paths.
 
 Selections are remembered by absolute path in Ilmek/settings.json under the OS configuration directory. When upgrading from a development build, export your settings first, turn off its login item, then import the backup and re-enable startup in Ilmek. A repository that returns at a previously checked path is checked again. Clear affects only the current list.
@@ -59,13 +61,24 @@ A repository can belong to several categories. Dropping trusted folders onto a c
 
 To delete a category, click the trash icon beside its name. Review the name and repository count, then choose **Delete category**. **Cancel** or Escape closes the window without deleting anything. Deleting a category removes its folder rules and commit defaults. Your repositories stay in the workspace, in their other categories and on disk.
 
-In both views, **↓ Pull** fast-forwards the shown repositories. **↑ Commit & Push** opens a review with the current view’s commit defaults. Both actions follow search and filters. **Fetch all** checks saved repositories in the current workspace or category regardless of filters. To target only checked rows, use **Pull checked** or **Push checked**. Scanning uses the folder rules regardless of filters.
+In both views, **↓ Pull** fast-forwards the shown repositories. **↑ Push** opens a review with the current view’s commit defaults. Both actions follow search and filters. **Fetch all** checks saved repositories in the current workspace or category regardless of filters. To target only checked rows, use **Pull checked** or **Push checked**. Scanning uses the folder rules regardless of filters.
 
 Choose **All repositories → Folders** to manage workspace folders and ignored paths. Unlinking the primary folder promotes the next folder. Workspace ignores apply across all categories. Workspace scans can assign discoveries to matching categories. Existing workspace folders from earlier versions remain configured. Manage them independently under **Settings → Folders & scanning**.
 
 Check repositories and choose **Categories…** to add or remove multiple memberships, or open **•••** beside a repository (or right-click its name) and choose **Categories…**. Use **← Back** to return to the repository actions without closing the menu.
 
 Open **Commit message** in the top right to edit the default title and optional description. Edits save automatically for the current view. On narrow windows this button reads **Message**.
+
+## Create a release
+
+Open one repository and choose **Hosting → Releases → + Create release**. You can also open action search with Ctrl+K or Cmd+K and search for **Create release**. Use the account matching the origin. Local version edits and Git tags work without a hosting API.
+
+1. Start on a clean branch. Choose a project and a patch, minor or major bump, or enter a semantic version such as `1.4.0-rc.1`. Ilmek adds the `v` prefix to the annotated tag. It recognizes root Rust packages, Node.js, Python (PEP 621 or Poetry), Godot, Unity and a plain `VERSION` file. Version fields must be literal semantic versions. For a custom UTF-8 file, enter a relative path and a unique field name before `=` or `:`, or leave the field blank for a standalone version. Use **Tag only** for dynamic versions or projects with their own versioning tools.
+2. Inspect the workspace tabs. Rust and Node.js previews include the matching root entry in an existing Cargo.lock or package-lock.json. For a release with no file changes, choose **Tag only** and leave **Update CHANGELOG.md** off.
+3. Edit the notes in **CHANGELOG.md**. The starting text uses up to 100 non-merge commit subjects since the nearest reachable version tag. Check for sensitive information before sharing. The preview shows headings and bullets. Clearing **Include in commit** keeps the notes out of the changelog.
+4. Choose **Commit & push → Prepare release**. Review the destination, exact edits and tag before confirming. A local release creates a commit only when files change. If pushing, Ilmek checks origin and attempts an atomic branch and tag push. It never replaces a tag. A rejected push leaves the local commit and tag available to retry. Only use separate pushes for a remote that lacks atomic support, since the branch can succeed while the tag fails.
+5. Follow **Release activity** or reopen the version from **Releases**. Monitoring checks every 18 seconds while this page is open. **Retry run** requests another run without pushing the tag again. On GitHub, use **Retry failed jobs** for a failed run or retry the entire run after cancellation. Review deployment side effects first.
+6. When the workflow creates its own draft, wait for it to appear before saving or publishing. Check the notes, builds and assets. When SHA256SUMS is present, verify the downloaded folder or let the GitHub CLI download and verify a temporary copy. Verify separately if the host reports no CI data. Confirm publication only when ready. [Hosting support](providers.md#release-and-build-support) varies by provider. Save the draft before leaving if you need to keep changes to hosted notes.
 
 ## Build
 
@@ -124,9 +137,9 @@ Choose sidebar placement and sort order from the dropdowns. Expand **Visible det
 
 In a repository, append actions to a saved workflow. Check target repositories and choose **Settings → Workflows → + Schedule workflow**. On **Saved workflows**, select **Schedule…** beside a workflow. Set an interval or a local time and weekdays. Calendar jobs can catch up later on the same day. Scheduled jobs snapshot their templates, parameters and target paths. Only fetch and selected inspection commands can run unattended. Other workflows appear under **Due** for review. Parameters are saved as plain settings, so never enter secrets. Imported settings omit schedules and update trust configuration.
 
-With GitHub CLI signed in, open **Hosting** in a repository and choose **Pull requests**, **Issues**, **Workflow runs** or **Releases** to load up to 60 records per repository. Expand a title to see details and choose **Item actions** to prefill a command. Review it before running. **Clear filter** restores loaded results. If some repositories fail to load, expand **Error details** while browsing results from the others.
+With GitHub CLI signed in, open **Hosting** in a repository and choose **Pull requests**, **Issues** or **Workflow runs** to load up to 60 records per repository. Expand a title to see details and choose **Item actions** to prefill a command. Review it before running. **Clear filter** restores loaded results. If some repositories fail to load, expand **Error details** while browsing results from the others.
 
-Use **Hosting → GitHub tools** for GitHub CLI repository commands. With a saved provider account selected, the repository’s **Hosting** tab opens reviews directly. The top navigation’s **Hosting → Accounts** manages sign-in.
+With GitHub CLI selected, **Releases → More GitHub release actions** opens the command list directly. Use **Hosting → GitHub tools** for GitHub CLI repository commands. Saved provider accounts also expose **Reviews**, **Workflow runs** and **Releases** in the repository sidebar. The top navigation’s **Hosting → Accounts** manages sign-in.
 
 ## Remove, ignore or delete a repository
 
@@ -138,7 +151,7 @@ Right-click the repository name in the workspace list and choose **Remove or ign
 
 ## Signed update publishing
 
-For a manual check, enter the repository that hosts releases under **Settings → Updates**. The check uses curl to read the latest public release. It needs no signing key. A check alone leaves the installed files unchanged. Choose **Download releases** to install the appropriate package manually. The v0.1.5 build workflow does not sign automatic updates.
+For a manual check, enter the repository that hosts releases under **Settings → Updates**. The check uses curl to read the latest public release. It needs no signing key. A check alone leaves the installed files unchanged. Choose **Download releases** to install the appropriate package manually. The v0.1.6 build workflow does not sign automatic updates.
 
 Automatic updates default to off. Use a trusted GitHub owner/repository and the base64 line of the publisher's Minisign public key under **Settings → Updates**. The app checks the latest GitHub release on startup and daily when enabled. The check uses the installed GitHub CLI. Only a newer semantic version with a verified signature and matching signed repository, tag and asset name is eligible. An update replaces the writable executable on disk. Restart to use it. Use your package manager for system-owned installs. Publisher signing of macOS executables and the matching bundle is required to preserve a valid distribution signature.
 

@@ -21,7 +21,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         auth = self.headers.get("Authorization")
+        path = self.path.split("?")[0]
+        if path in ("/api/v1/repos/studio/app/releases", "/api/v4/projects/studio%2Fapp/releases"):
+            return self.respond([])
+        if path == "/api/v1/repos/studio/app/actions/runs":
+            return self.respond({"workflow_runs": [{"id": 41, "head_sha": "abc", "head_branch": "v1.2.3", "status": "cancelled"}]})
+        if path == "/api/v4/projects/studio%2Fapp/pipelines":
+            return self.respond([{"id": 42, "sha": "abc", "ref": "v1.2.3", "status": "canceled"}])
+        if path == "/studio/_apis/build/builds":
+            return self.respond({"value": [{"id": 43, "repository": {"name": "app"}, "definition": {"id": 91},
+                                           "sourceBranch": "refs/tags/v1.2.3", "sourceVersion": "abc", "result": "canceled"}]})
+        if path == "/rest/api/latest/projects/studio/repos/app/commits/abc/builds":
+            return self.respond({"values": [{"key": "test", "state": "SUCCESSFUL"}]})
         if auth == "Bearer example-only":
+            if self.path == "/api/v3/repos/studio/app/releases":
+                return self.respond([{"id": 31, "tag_name": "v1.2.3", "draft": True, "body": "Draft"}])
+            if self.path.startswith("/api/v3/repos/studio/app/actions/runs?"):
+                return self.respond({"workflow_runs": [
+                    {"id": i, "name": "Build", "head_branch": ref, "head_sha": "abc",
+                     "status": "completed", "conclusion": state}
+                    for i, ref, state in [(7, "main", "success"), (8, "v1.2.3", "cancelled"),
+                                          (9, "v1.2.3", "failure")]]})
             if self.path.startswith("/api/v4/projects?membership=true"):
                 return self.respond([{"path_with_namespace": "studio/app"}])
             if self.path.startswith("/api/v4/projects/studio%2Fapp/merge_requests?"):
@@ -31,9 +51,29 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.respond({"error": auth}, 401)
 
     def do_POST(self):
+        if self.path in ("/api/v1/repos/studio/app/actions/runs/41/rerun",
+                         "/api/v4/projects/studio%2Fapp/pipelines/42/retry"):
+            return self.respond({})
+        if self.path in ("/api/v3/repos/studio/app/actions/runs/8/rerun",
+                         "/api/v3/repos/studio/app/actions/runs/9/rerun-failed-jobs"):
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         query = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/studio/_apis/build/builds?api-version=7.1" and query["definition"]["id"] == 91 and query["sourceVersion"] == "abc":
+            return self.respond({})
+        if self.path == "/api/v4/projects/studio%2Fapp/releases" and query["description"] == "Release":
+            return self.respond({})
         if self.path.startswith("/team/Project/_apis/wit/wiql?") and "@project" in query["query"]:
             return self.respond({"workItems": [{"id": 1}]})
+        self.respond({}, 400)
+
+    def do_PATCH(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if (self.path == "/api/v3/repos/studio/app/releases/31" and
+                body["body"] == "Reviewed\nnotes" and not body["draft"]):
+            return self.respond({"id": 31})
         self.respond({}, 400)
 
 

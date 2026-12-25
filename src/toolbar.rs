@@ -30,6 +30,7 @@ impl Dashboard {
         let tiny = width < 500.;
         if compact {
             ui.spacing_mut().button_padding.x = 5.;
+            ui.spacing_mut().item_spacing.x = 4.;
         }
         let scope = self
             .category
@@ -58,7 +59,7 @@ impl Dashboard {
                 .add(
                     egui::TextEdit::singleline(query)
                         .hint_text("🔍 Search")
-                        .desired_width((width - 545.).clamp(78., 220.))
+                        .desired_width((width - 660.).clamp(78., 220.))
                         .margin(egui::Margin::symmetric(8, 6)),
                 )
                 .on_hover_text(format!("Search repositories or branches · {find}"));
@@ -73,11 +74,27 @@ impl Dashboard {
                 self.persist();
             }
 
+            let sync_size = egui::vec2(
+                if tiny {
+                    46.
+                } else if compact {
+                    60.
+                } else {
+                    84.
+                },
+                30.,
+            );
             let push = ui
-                .button("↑")
+                .add(
+                    Button::new(RichText::new(if tiny { "Push" } else { "↑ Push" }).strong())
+                        .min_size(sync_size),
+                )
                 .on_hover_text("Commit & Push · Review all shown repositories");
             let pull = ui
-                .button("↓")
+                .add(
+                    Button::new(RichText::new(if tiny { "Pull" } else { "↓ Pull" }).strong())
+                        .min_size(sync_size),
+                )
                 .on_hover_text("Pull · Fast-forward all shown repositories");
             if push.clicked() || pull.clicked() {
                 let paths = self.toolbar_targets();
@@ -461,8 +478,8 @@ mod tests {
                     "Menu",
                     "🔍 Search",
                     if width == 700. { "Scan" } else { "⛶ Scan" },
-                    "↑",
-                    "↓",
+                    "↑ Push",
+                    "↓ Pull",
                     if category.is_some() {
                         "Games"
                     } else {

@@ -1317,6 +1317,11 @@ impl Dashboard {
                     .any(|(code, _)| changes::conflicted(code)))
     }
     fn actions(&mut self, ui: &mut egui::Ui) {
+        if self.desk.paths.len() == 1 && matches!(self.desk.page.as_str(), "Releases" | "Actions") {
+            if self.release_page(ui) {
+                return;
+            }
+        }
         if self.desk.paths.len() != 1 {
             ui.heading(format!("{} repositories", self.desk.paths.len()));
             let mut page = self.desk.page.clone();
@@ -1422,6 +1427,7 @@ impl Dashboard {
             interface::state_panel(ui,"GitHub tools","Open the repository on GitHub or expand More actions to publish, fork or browse organizations. Manage GitHub CLI sign-in under Hosting → Accounts.");
         }
         if !self.desk.paths.is_empty()
+            && !(self.desk.paths.len() == 1 && self.desk.page == "Releases")
             && matches!(
                 self.desk.page.as_str(),
                 "Pull requests" | "Issues" | "Actions" | "Releases"
@@ -1452,6 +1458,14 @@ impl Dashboard {
         let d = &mut self.desk;
         ui.separator();
         let filter = d.search.trim().to_lowercase();
+        if d.paths.len() == 1
+            && !filter.is_empty()
+            && "releases create release".contains(&filter)
+            && ui.button("Releases  /  Create release").clicked()
+        {
+            self.begin_release(true);
+            return;
+        }
         let mut actions: Vec<_> = MENU
             .lines()
             .map(entry)
@@ -1509,7 +1523,10 @@ impl Dashboard {
                         d.search.clear();
                     }
                 }
-                ui.toggle_value(&mut self.pane.extra, "More actions & workflows");
+                // The single-repository release list already toggles this panel.
+                if d.page != "Releases" || d.paths.len() != 1 {
+                    ui.toggle_value(&mut self.pane.extra, "More actions & workflows");
+                }
             });
             if !self.pane.extra && d.action.is_empty() {
                 return;

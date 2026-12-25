@@ -1,5 +1,12 @@
 # Ilmek changelog
 
+## [0.1.6](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.6) — 2026-12-25
+
+- **Create a release from Ilmek.** Open Releases → + Create release to review version edits, write release notes, and push the branch and annotated tag together. Choose tag-only mode for projects that manage versions separately.
+- **Retry interrupted builds.** Monitor release builds and retry a cancelled run without pushing another tag. GitHub also supports retrying just the failed jobs. Hosted features vary by provider.
+- **Find Pull and Push beside Fetch all.** Both buttons now have wider click targets and visible labels. Push still opens a review for the repositories shown. One menu now opens the additional GitHub release commands.
+- **Repair Linux launcher icons.** In Settings → Tray & startup, install or refresh the application launcher for your account. AppImage shortcuts point to the original executable and a persistent icon. Linux packages include eight PNG sizes.
+
 ## [0.1.5](https://github.com/guraysenova/Ilmek/releases/tag/v0.1.5) — 2026-12-24
 
 - **Inspect sprites in Changes and History.** Turn on **Pixel perfect** next to the zoom slider to keep edges sharp. The setting follows you between previews until you close Ilmek.
