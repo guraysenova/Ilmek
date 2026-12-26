@@ -24,6 +24,13 @@ pub struct Prefs {
     pub theme: String,
     pub themes: BTreeMap<String, themes::Palette>,
     pub unified_diff: bool,
+    pub preview_pixel_perfect: bool,
+    pub preview_wireframe: bool,
+    pub preview_independent: bool,
+    pub preview_grid: bool,
+    pub preview_reduced_motion: bool,
+    pub preview_options: review::Options,
+    pub preview_perspective: bool,
     pub log: Vec<String>,
     pub filter: String,
     pub query: String,
@@ -826,6 +833,23 @@ impl Dashboard {
                                                             "Single pane",
                                                         )
                                                         .changed();
+                                                });
+                                                ui.collapsing("Asset previews",|ui|{
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_pixel_perfect,"Start images in pixel-perfect mode").changed();
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_perspective,"Open models in perspective").changed();
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_reduced_motion,"Reduce motion (manual blink and slideshow)").changed();
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_grid,"Show preview grids by default").changed();
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_independent,"Pan split images independently").changed();
+                                                    dirty|=ui.checkbox(&mut self.settings.prefs.preview_wireframe,"Open meshes in wireframe").changed();
+                                                    dirty|=self.settings.prefs.preview_options.draw(ui);
+                                                    ui.weak("Defaults apply to new previews. Audio starts paused.");
+                                                    for (title,feature,enabled) in [
+                                                        ("PDF page rendering","pdf-preview",cfg!(feature="pdf-preview")),
+                                                        ("WAV, MP3, FLAC and Ogg playback","audio-output",cfg!(feature="audio-output"))
+                                                    ]{
+                                                        ui.label(format!("{title} · {}",if enabled{"Included"}else{"Not included"}));
+                                                        ui.weak(format!("Build with --features {feature} to include it. Omit this feature to disable it."));
+                                                    }
                                                 });
                                                 if !self.settings.prefs.tabs.is_empty()
                                                     && ui.button("Clear recent tabs").clicked()

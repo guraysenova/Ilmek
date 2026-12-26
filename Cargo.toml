@@ -10,8 +10,21 @@ keywords = ["git", "git-gui", "git-client", "multi-repo", "mcp"]
 categories = ["development-tools", "gui"]
 readme = "README.md"
 
+[features]
+audio-output = ["dep:rodio"]
+pdf-preview = ["dep:hayro"]
+
 [dependencies]
-image = { version="0.25.10", default-features=false, features=["png","jpeg","gif","webp","bmp","ico","tiff"] }
+hayro = {version="0.10",default-features=false,optional=true}
+resvg = {version="0.51", default-features=false}
+csv = "1.4"
+quick-xml = "0.41"
+serde_yaml_ng = "0.10"
+asefile = "0.3.8"
+rodio = {version="0.23", default-features=false, features=["playback","wav","mp3","flac","vorbis","mp4","symphonia-adpcm","symphonia-mkv"], optional=true}
+image = { version="0.25.10", default-features=false, features=["png","jpeg","gif","webp","bmp","ico","tiff","dds","hdr","exr","pnm","tga","qoi"] }
+ttf-parser = "0.25"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 rfd = "0.15"
 serde = {version="1", features=["derive"]}

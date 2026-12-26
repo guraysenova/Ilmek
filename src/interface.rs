@@ -111,7 +111,14 @@ impl Dashboard {
             && !home
             && !ctx.wants_keyboard_input()
             && Action::Back.pressed(ctx, &self.settings.prefs);
-        if back {
+        if available
+            && self.desk.page == "History"
+            && self.extra.expanded
+            && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.extra.expanded = false;
+        } else if back {
             self.desk = Default::default()
         }
         if available && Action::Preferences.pressed(ctx, &self.settings.prefs) {

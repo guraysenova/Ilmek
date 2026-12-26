@@ -43,6 +43,11 @@ jobs:
           cargo test --locked --release assistant::tests::mock_model -- --ignored --exact
       - run: cargo test --release --locked
       - if: runner.os == 'Linux'
+        name: Install audio development headers for optional viewer tests
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Test optional audio and PDF viewers
+        run: cargo test --release --locked --all-features review::
+      - if: runner.os == 'Linux'
         name: Check provider HTTPS transport
         run: |
           binary=$(cargo test --release --locked --no-run --message-format=json | python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("profile",{}).get("test") and m.get("executable") and m["target"]["name"]=="ilmek"))')

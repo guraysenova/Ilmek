@@ -74,6 +74,8 @@ In **Branches**, select a branch to see what a merge would bring into your curre
 
 In **History**, search commit messages or filter the graph by author, date or branch. Select a commit and a changed file to compare text or sprites with the parent revision. **Expand preview** gives the comparison more room.
 
+Select a supported asset in **Changes** or **History** to open its viewer inline. Use **Patch** for the text diff, **Hex** for bytes and **Asset gallery** for thumbnails. **Revisions** can follow file renames. Adjust HDR exposure, step through supported skeletal clips, inspect changed JSON branches, browse ZIP members, or compare sampled spreadsheet and SQLite rows without opening an external application. For PDF rendering and audio output, build with `cargo build --locked --release --features pdf-preview,audio-output` (Linux requires ALSA development headers). See the [asset support table and limitations](docs/asset-preview-implementation.md).
+
 ![History comparing two versions of a transparent sprite beside the commit graph](docs/images/history.png)
 
 ### Create a release

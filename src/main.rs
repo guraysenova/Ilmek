@@ -1052,6 +1052,27 @@ impl Dashboard {
 const GREEN: Color32 = Color32::from_rgb(107, 225, 181);
 impl eframe::App for Dashboard {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.settings.prefs.preview_options.activate();
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("preview_reduced_motion"),
+                self.settings.prefs.preview_reduced_motion,
+            );
+            data.insert_temp(
+                egui::Id::new("preview_options"),
+                self.settings.prefs.preview_options,
+            );
+            data.insert_temp(
+                egui::Id::new("preview_defaults"),
+                (
+                    self.settings.prefs.preview_pixel_perfect,
+                    self.settings.prefs.preview_wireframe,
+                    self.settings.prefs.preview_perspective,
+                    self.settings.prefs.preview_grid,
+                    self.settings.prefs.preview_independent,
+                ),
+            );
+        });
         self.poll(ctx);
         if self.deletion.is_some() {
             self.delete_dialog(ctx);

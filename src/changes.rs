@@ -2,13 +2,15 @@ use super::*;
 use egui::{Align, Button, Layout, ScrollArea, TextEdit, Ui};
 #[derive(Default)]
 pub struct Pane {
+    pub summary: review::summary::Summary,
+    pub gallery: review::gallery::Gallery,
     pub tab: String,
     pub items: Vec<String>,
     load_error: Option<String>,
     pub query: String,
     pub file: String,
     pub staged: bool,
-    pub text: Option<review::Preview>,
+    pub text: Option<review::HistoryLoad<review::Preview>>,
     pub mode: review::Mode,
     pub extra: bool,
     pub drafts: BTreeMap<PathBuf, Defaults>,
@@ -38,6 +40,26 @@ fn change_label(code: &str, staged: bool) -> &'static str {
         Some(b'A') => "Added",
         _ => "Edited",
     }
+}
+fn sources(file: &str, status: u8, staged: bool, new: bool, conflict: bool) -> [review::Source; 2] {
+    use review::Source::*;
+    let before = if conflict {
+        Blob(format!(":2:{file}"))
+    } else if new || status == b'A' {
+        Absent
+    } else if staged {
+        Blob(format!("HEAD:{file}"))
+    } else {
+        Blob(format!(":0:{file}"))
+    };
+    let after = if status == b'D' {
+        Absent
+    } else if staged {
+        Blob(format!(":0:{file}"))
+    } else {
+        Disk(file.to_owned())
+    };
+    [before, after]
 }
 pub(crate) fn patch(p: &Path, file: &str, staged: bool, new: bool) -> Result<String, String> {
     if new {
@@ -131,6 +153,7 @@ impl Dashboard {
         self.pane.title = d.title;
         self.pane.body = d.body;
         self.pane.text = None;
+        self.pane.summary = Default::default();
         self.pane.file.clear();
         self.pane.extra = false;
     }
@@ -149,6 +172,7 @@ impl Dashboard {
             .on_hover_text("Refresh local changes without fetching")
             .clicked()
         {
+            self.pane.summary = Default::default();
             let (tx, rx) = channel();
             let p = path.to_owned();
             self.rx = Some(rx);
@@ -247,10 +271,68 @@ impl Dashboard {
                         .desired_width(f32::INFINITY)
                         .hint_text("Find changed files"),
                 );
+                ui.horizontal_wrapped(|ui| {
+                    pane.summary.toggle(ui);
+                    pane.gallery.toggle(ui, &p);
+                });
+                pane.summary.show(ui, &p, || {
+                    let mut items = Vec::new();
+                    for (code, file) in &self.desk.files {
+                        for staged in [false, true] {
+                            if includes(code, staged) {
+                                items.push(sources(
+                                    file,
+                                    code.as_bytes()[usize::from(!staged)],
+                                    staged,
+                                    code == "??",
+                                    conflicted(code),
+                                ))
+                            }
+                        }
+                    }
+                    items
+                });
+                if pane.gallery.enabled() {
+                    let query = self.nav.file_filter.to_lowercase();
+                    let mut entries = Vec::new();
+                    for (i, (code, file)) in self.desk.files.iter().enumerate() {
+                        if !file.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        for group in [false, true] {
+                            if !includes(code, group) {
+                                continue;
+                            }
+                            let deleted = change_label(code, group) == "Deleted";
+                            use review::Source::*;
+                            let src = match (group, deleted) {
+                                (true, true) => Blob(format!("HEAD:{file}")),
+                                (false, false) => Disk(file.clone()),
+                                _ => Blob(format!(":0:{file}")),
+                            };
+                            if review::gallery::picture(&src) {
+                                entries.push((
+                                    i * 2 + usize::from(group),
+                                    format!(
+                                        "{} · {} · {file}",
+                                        if group { "Staged" } else { "Working" },
+                                        change_label(code, group)
+                                    ),
+                                    src,
+                                ))
+                            }
+                        }
+                    }
+                    if let Some(key) = pane.gallery.grid(ui, entries, 105.) {
+                        pane.file = self.desk.files[key / 2].1.clone();
+                        pane.staged = key % 2 == 1;
+                        pane.text = None;
+                    }
+                }
                 ScrollArea::vertical()
                     .id_salt("index")
                     .auto_shrink([false, false])
-                    .max_height(h - 205.)
+                    .max_height(h - 230. - if pane.gallery.enabled() { 110. } else { 0. })
                     .show(ui, |ui| {
                         for (group, n) in [(false, working), (true, staged)] {
                             if n == 0 {
@@ -488,39 +570,30 @@ impl Dashboard {
                         .files
                         .iter()
                         .any(|(c, f)| *f == pane.file && conflicted(c));
-                    if pane.text.is_none() {
-                        use review::Source::*;
-                        let file = &pane.file;
-                        let status = self
-                            .desk
-                            .files
-                            .iter()
-                            .find(|(_, f)| f == file)
-                            .map(|(c, _)| c.as_bytes()[usize::from(!pane.staged)])
-                            .unwrap_or_default();
-                        let before = if conflict {
-                            Blob(format!(":2:{file}"))
-                        } else if new || status == b'A' {
-                            Absent
-                        } else if pane.staged {
-                            Blob(format!("HEAD:{file}"))
-                        } else {
-                            Blob(format!(":0:{file}"))
-                        };
-                        let after = if status == b'D' {
-                            Absent
-                        } else if pane.staged {
-                            Blob(format!(":0:{file}"))
-                        } else {
-                            Disk(file.clone())
-                        };
-                        pane.text = Some(review::Preview::new(
-                            patch(&p, file, pane.staged, new).unwrap_or_else(|e| e),
-                            new,
-                            [before, after],
-                        ));
-                    }
-                    let view = pane.text.as_mut().unwrap();
+                    let path = p.clone();
+                    let selected = pane.file.clone();
+                    let staged = pane.staged;
+                    let status = self
+                        .desk
+                        .files
+                        .iter()
+                        .find(|(_, f)| f == &selected)
+                        .map(|(c, _)| c.as_bytes()[usize::from(!staged)])
+                        .unwrap_or_default();
+                    let Some(view) =
+                        pane.text
+                            .get_or_insert_with(Default::default)
+                            .get(ui, move || {
+                                let file = &selected;
+                                Ok(review::Preview::new(
+                                    patch(&path, file, staged, new).unwrap_or_else(|e| e),
+                                    new,
+                                    sources(file, status, staged, new, conflict),
+                                ))
+                            })
+                    else {
+                        return;
+                    };
                     ui.horizontal_wrapped(|ui| {
                         ui.add(
                             egui::Label::new(RichText::new(&pane.file).strong().size(16.))
@@ -840,11 +913,11 @@ mod tests {
                 .collect();
             app.pane.file = app.desk.files[0].1.clone();
             app.pane.staged = true;
-            app.pane.text = Some(review::Preview::new(
+            app.pane.text = Some(review::HistoryLoad::Ready(Ok(review::Preview::new(
                 "@@ -1 +1 @@\n-old\n+new".into(),
                 false,
                 [review::Source::Absent, review::Source::Absent],
-            ));
+            ))));
             let frame = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(

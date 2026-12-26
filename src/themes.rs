@@ -575,6 +575,14 @@ mod tests {
             let prefs: desk::Prefs =
                 serde_json::from_value(serde_json::json!({"light":light})).unwrap();
             assert_eq!(prefs.selected_theme(), BUILTINS[usize::from(light)]);
+            assert!(
+                !prefs.preview_pixel_perfect
+                    && !prefs.preview_wireframe
+                    && !prefs.preview_perspective
+                    && !prefs.preview_grid
+                    && !prefs.preview_reduced_motion
+                    && !prefs.preview_independent
+            );
         }
         let sample = parse_theme(&include_bytes!("../docs/themes/harbor.json")[..]).unwrap();
         sample.palette.readable().unwrap();

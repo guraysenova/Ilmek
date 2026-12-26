@@ -85,6 +85,7 @@ impl Preview {
     ) -> Option<Action> {
         let s = &mut self.selection;
         s.enabled = !locked
+            && !self.inspector.showing_asset()
             && self.adds + self.dels > 0
             && !images::Images::supported(&self.sources)
             && !self.text.contains('\u{fffd}')

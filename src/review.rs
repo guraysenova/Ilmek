@@ -1,8 +1,47 @@
+mod assets;
+mod cache;
+mod composite;
+pub(crate) mod gallery;
 mod images;
 mod lines;
+mod pdf;
+mod settings;
+use settings::options;
+pub(crate) use settings::Options;
+mod raster;
+mod registry;
+pub(crate) mod summary;
+mod vector;
 use super::*;
 use egui::{RichText, ScrollArea, Ui};
 use std::io::Read;
+
+fn reduced_motion(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(egui::Id::new("preview_reduced_motion")))
+        .unwrap_or(false)
+}
+
+// Leave keyboard input with editors, modal windows and focused widgets.
+fn shortcut(ui: &Ui, key: egui::Key) -> bool {
+    !ui.ctx().wants_keyboard_input()
+        && ui.is_enabled()
+        && !ui.ctx().memory(|m| m.any_popup_open())
+        && ui.input_mut(|i| !i.modifiers.any() && i.consume_key(egui::Modifiers::NONE, key))
+}
+fn zoom_step(ui: &Ui) -> f32 {
+    if shortcut(ui, egui::Key::Plus) || shortcut(ui, egui::Key::Equals) {
+        0.25
+    } else if shortcut(ui, egui::Key::Minus) {
+        -0.25
+    } else {
+        0.
+    }
+}
+
+fn defaults(ctx: &egui::Context) -> (bool, bool, bool, bool, bool) {
+    ctx.data(|d| d.get_temp(egui::Id::new("preview_defaults")))
+        .unwrap_or_default()
+}
 
 #[derive(Default, Copy, Clone, PartialEq)]
 pub enum Mode {
@@ -22,29 +61,56 @@ pub enum Source {
 
 impl Source {
     fn bytes(&self, p: &Path, mb: u64) -> Result<Vec<u8>, String> {
+        let mb = mb.min(settings::current().input_limit());
         let limit = mb * 1024 * 1024;
         let mut data = Vec::new();
         let err = |e: std::io::Error| e.to_string();
         match self {
             Self::Absent => return Err("File does not exist in this version.".into()),
             Self::Blob(spec) => {
-                let size = output(p, &["cat-file", "-s", spec])?
+                let read_git = |args: &[&str]| {
+                    let out = git(p)
+                        .env("GIT_NO_LAZY_FETCH", "1")
+                        .env("GIT_NO_REPLACE_OBJECTS", "1")
+                        .args(args)
+                        .output()
+                        .map_err(err)?;
+                    if !out.status.success() {
+                        return Err("Revision unavailable locally.".to_owned());
+                    }
+                    Ok(out.stdout)
+                };
+                let id = read_git(&["rev-parse", "--verify", "--end-of-options", spec])?;
+                let id = std::str::from_utf8(&id)
+                    .map_err(|_| "Invalid object ID")?
+                    .trim();
+                if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("Invalid object ID".into());
+                }
+                let size = String::from_utf8_lossy(&read_git(&["cat-file", "-s", id])?)
+                    .trim()
                     .parse::<u64>()
                     .unwrap_or(u64::MAX);
                 if size > limit {
                     return Err(format!("File exceeds the {mb} MB preview limit."));
                 }
-                let o = git(p)
-                    .args(["cat-file", "blob", spec])
-                    .output()
-                    .map_err(err)?;
-                if !o.status.success() {
-                    return Err(String::from_utf8_lossy(&o.stderr).into_owned());
-                }
-                data = o.stdout;
+                data = read_git(&["cat-file", "blob", id])?;
             }
             Self::Disk(file) => {
+                if Path::new(file)
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err("Invalid preview path.".into());
+                }
                 let path = p.join(file);
+                for parent in path.ancestors().skip(1).take_while(|dir| *dir != p) {
+                    if parent.is_symlink() || parent.join(".git").exists() {
+                        return Err(
+                            "Preview cannot cross linked folders or nested repositories.".into(),
+                        );
+                    }
+                }
                 if path.is_symlink()
                     || !path.is_file()
                     || !path
@@ -150,11 +216,14 @@ fn pairs(rows: &[Row]) -> Vec<[Option<usize>; 2]> {
     out
 }
 pub struct Preview {
+    binary: bool,
+    animation_checked: bool,
     pub text: String,
     rows: Vec<Row>,
     split: Vec<[Option<usize>; 2]>,
     sources: [Source; 2],
-    snapshots: [Option<Result<Vec<String>, String>>; 2],
+    snapshots: [HistoryLoad<Vec<String>>; 2],
+    inspector: assets::Inspector,
     images: Option<images::Images>,
     selection: lines::Selection,
     adds: usize,
@@ -172,11 +241,14 @@ impl Preview {
         let adds = rows.iter().filter(|r| r.kind == '+').count();
         let dels = rows.iter().filter(|r| r.kind == '-').count();
         Self {
+            animation_checked: false,
+            binary: text.lines().any(|line| line.starts_with("Binary files ")),
             text,
             rows,
             split,
+            inspector: assets::Inspector::for_sources(&sources),
             sources,
-            snapshots: [None, None],
+            snapshots: Default::default(),
             images: None,
             selection: Default::default(),
             adds,
@@ -184,10 +256,23 @@ impl Preview {
         }
     }
     pub fn draw(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, labels: [&str; 2], height: f32) {
-        if images::Images::supported(&self.sources) {
-            self.images
-                .get_or_insert_with(|| images::Images::load(p, &self.sources, ui.ctx()))
-                .draw(ui, labels, height);
+        let picture = images::Images::supported(&self.sources) || self.inspector.discovered_image();
+        if self
+            .inspector
+            .show(ui, p, &self.sources, height, picture, self.binary)
+        {
+            return;
+        }
+        if picture && !self.inspector.patch {
+            let images = self
+                .images
+                .get_or_insert_with(|| images::Images::load(p, &self.sources, ui.ctx()));
+            images.draw(ui, labels, height);
+            if images.animated && !self.animation_checked {
+                self.animation_checked = true;
+                self.inspector.open_animation();
+                ui.ctx().request_repaint();
+            }
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -222,19 +307,18 @@ impl Preview {
         let side = usize::from(*mode == Mode::After);
         if matches!(mode, Mode::Before | Mode::After) {
             ui.strong(labels[side]);
-            let snapshot = self.snapshots[side].get_or_insert_with(|| {
-                self.sources[side]
-                    .read(p)
+            let src = self.sources[side].clone();
+            let path = p.to_owned();
+            let snapshot = self.snapshots[side].get(ui, move || {
+                src.read(&path)
                     .map(|s| s.lines().map(str::to_owned).collect())
             });
             match snapshot {
-                Err(e) => {
-                    ui.weak(e.as_str());
-                }
-                Ok(lines) if lines.is_empty() => {
+                None => {}
+                Some(lines) if lines.is_empty() => {
                     ui.weak("Empty file");
                 }
-                Ok(lines) => {
+                Some(lines) => {
                     ScrollArea::both()
                         .id_salt(("version", side))
                         .auto_shrink([false, false])
@@ -340,10 +424,58 @@ fn code(ui: &mut Ui, line: String, kind: char, gutter: impl FnOnce(&mut Ui)) {
     );
 }
 
-// Dropping a selection drops its receiver, so late results cannot replace the current preview.
+// Keep expensive decoders serialized. The batch pool waits for a whole list,
+// whereas this queue must accept new visible tiles while a batch is running.
+fn enqueue(job: impl FnOnce() + Send + 'static) {
+    schedule(false, job)
+}
+fn schedule(background: bool, job: impl FnOnce() + Send + 'static) {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    type Job = Box<dyn FnOnce() + Send>;
+    type Queue = Arc<(Mutex<[VecDeque<Job>; 2]>, Condvar)>;
+    static QUEUE: OnceLock<Queue> = OnceLock::new();
+    let shared = QUEUE.get_or_init(|| {
+        let shared: Queue = Arc::new((Mutex::new(Default::default()), Condvar::new()));
+        let worker = shared.clone();
+        thread::spawn(move || {
+            let mut burst = 0;
+            loop {
+                let (lock, wake) = &*worker;
+                let mut queues = lock.lock().unwrap();
+                while queues.iter().all(VecDeque::is_empty) {
+                    queues = wake.wait(queues).unwrap();
+                }
+                let low = queues[0].is_empty() || (burst >= 8 && !queues[1].is_empty());
+                let work = queues[usize::from(low)].pop_front().unwrap();
+                drop(queues);
+                burst = if low { 0 } else { burst + 1 };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            }
+        });
+        shared
+    });
+    let (lock, wake) = &**shared;
+    let mut queues = lock.lock().unwrap();
+    if queues[0].len() + queues[1].len() >= 128 {
+        if background {
+            return;
+        }
+        if queues[1].pop_front().is_none() {
+            queues[0].pop_front();
+        }
+    }
+    let options = settings::current();
+    queues[usize::from(background)].push_back(Box::new(move || {
+        options.activate();
+        job()
+    }));
+    wake.notify_one();
+}
+// Dropping a selection cancels pending work and discards late results.
 pub enum HistoryLoad<T> {
     Idle,
-    Reading(Receiver<Result<T, String>>),
+    Reading(Receiver<Result<T, String>>, std::sync::Arc<()>),
     Ready(Result<T, String>),
 }
 impl<T> Default for HistoryLoad<T> {
@@ -357,16 +489,38 @@ impl<T: Send + 'static> HistoryLoad<T> {
         ui: &mut Ui,
         start: impl FnOnce() -> Result<T, String> + Send + 'static,
     ) -> Option<&mut T> {
+        self.request(ui, false, move |_| start())
+    }
+    fn thumbnail(
+        &mut self,
+        ui: &mut Ui,
+        start: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Option<&mut T> {
+        self.request(ui, true, move |_| start())
+    }
+    fn request(
+        &mut self,
+        ui: &mut Ui,
+        background: bool,
+        start: impl FnOnce(&dyn Fn() -> bool) -> Result<T, String> + Send + 'static,
+    ) -> Option<&mut T> {
         if matches!(self, Self::Idle) {
             let (tx, rx) = channel();
-            *self = Self::Reading(rx);
+            let ticket = std::sync::Arc::new(());
+            let pending = std::sync::Arc::downgrade(&ticket);
+            *self = Self::Reading(rx, ticket);
             let ctx = ui.ctx().clone();
-            thread::spawn(move || {
-                let _ = tx.send(start());
-                ctx.request_repaint();
+            schedule(background, move || {
+                let cancelled = || pending.strong_count() == 0;
+                if cancelled() {
+                    return;
+                }
+                if tx.send(start(&cancelled)).is_ok() {
+                    ctx.request_repaint();
+                }
             });
         }
-        if let Self::Reading(rx) = self {
+        if let Self::Reading(rx, _ticket) = self {
             match rx.try_recv() {
                 Ok(result) => *self = Self::Ready(result),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -395,6 +549,8 @@ struct Change {
 }
 #[derive(Default)]
 pub struct Commit {
+    summary: summary::Summary,
+    gallery: gallery::Gallery,
     hash: String,
     parent: String,
     files: Vec<Change>,
@@ -420,6 +576,9 @@ impl Commit {
             "--name-status",
             "-z",
             "-M",
+            "-C",
+            "--find-copies-harder",
+            "-l512",
         ];
         if !parent.is_empty() {
             args.push(&parent);
@@ -463,6 +622,9 @@ impl Commit {
             "--no-ext-diff",
             "--no-textconv",
             "-M",
+            "-C",
+            "--find-copies-harder",
+            "-l512",
         ];
         if !parent.is_empty() {
             args.push(parent);
@@ -471,11 +633,33 @@ impl Commit {
         if f.path != f.old {
             args.push(&f.path);
         }
-        let out = git(p).args(args).output().map_err(|e| e.to_string())?;
+        // A path-limited diff of a copy can also include edits to its source.
+        // Compare exactly the two blobs in that case.
+        let mut cmd = git(p);
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        if f.status == 'C' {
+            cmd.args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--end-of-options",
+            ])
+            .arg(format!("{parent}:{}", f.old))
+            .arg(format!("{hash}:{}", f.path))
+            .arg("--");
+        } else {
+            cmd.args(args);
+        }
+        let out = cmd.output().map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).into_owned());
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(Preview::new(text, false, Self::sources(hash, parent, f)))
+    }
+    fn sources(hash: &str, parent: &str, f: &Change) -> [Source; 2] {
         let before = if f.status == 'A' || parent.is_empty() {
             Source::Absent
         } else {
@@ -486,7 +670,7 @@ impl Commit {
         } else {
             Source::Blob(format!("{}:{}", hash, f.path))
         };
-        Ok(Preview::new(text, false, [before, after]))
+        [before, after]
     }
     pub fn show(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, expanded: &mut bool) {
         ui.add(
@@ -505,6 +689,7 @@ impl Commit {
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Changed files · {}", self.files.len()));
             if !*expanded {
+                self.summary.toggle(ui);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .desired_width(135.)
@@ -526,67 +711,100 @@ impl Commit {
             }
         });
         if !*expanded {
+            self.summary.show(ui, p, || {
+                self.files
+                    .iter()
+                    .map(|f| Self::sources(&self.hash, &self.parent, f))
+                    .collect()
+            });
             let query = self.filter.to_lowercase();
-            let mut matched = false;
-            ScrollArea::vertical()
-                .id_salt(("commit-files", &self.hash))
-                .max_height(112.)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.;
-                    for (i, f) in self.files.iter().enumerate() {
-                        if !query.is_empty()
-                            && !f.path.to_lowercase().contains(&query)
+            self.gallery.toggle(ui, p);
+            if self.gallery.enabled() {
+                let entries = self
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, f)| {
+                        if !f.path.to_lowercase().contains(&query)
                             && !f.old.to_lowercase().contains(&query)
                         {
-                            continue;
+                            return None;
                         }
-                        matched = true;
-                        let desc = match f.status {
-                            'A' => "Added",
-                            'D' => "Deleted",
-                            'R' => "Renamed",
-                            'C' => "Copied",
-                            'T' => "Type changed",
-                            _ => "Modified",
-                        };
-                        let tip = if f.old != f.path {
-                            format!("{} → {}", f.old, f.path)
+                        let src = if f.status == 'D' {
+                            Source::Blob(format!("{}:{}", self.parent, f.old))
                         } else {
-                            f.path.clone()
+                            Source::Blob(format!("{}:{}", self.hash, f.path))
                         };
-                        ui.horizontal(|ui| {
-                            let width = (ui.available_width() - 97.).max(85.);
-                            let label = format!("{}   {}", f.status, f.path);
-                            let select = ui
-                                .add_sized(
-                                    [width, 26.],
-                                    egui::Button::new(label)
-                                        .selected(i == self.index)
-                                        .truncate(),
-                                )
-                                .on_hover_text(format!("{desc} · {tip}"))
-                                .clicked();
-                            if ui
-                                .small_button(if i == self.index {
-                                    "Viewing"
-                                } else {
-                                    "Preview"
-                                })
-                                .on_hover_text(desc)
-                                .clicked()
-                                || select
+                        gallery::picture(&src)
+                            .then(|| (i, format!("{}  {}", f.status, f.path), src))
+                    })
+                    .collect();
+                if let Some(index) = self.gallery.grid(ui, entries, 112.) {
+                    self.index = index;
+                    self.preview = HistoryLoad::Idle;
+                }
+            } else {
+                let mut matched = false;
+                ScrollArea::vertical()
+                    .id_salt(("commit-files", &self.hash))
+                    .max_height(112.)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        for (i, f) in self.files.iter().enumerate() {
+                            if !query.is_empty()
+                                && !f.path.to_lowercase().contains(&query)
+                                && !f.old.to_lowercase().contains(&query)
                             {
-                                if self.index != i {
-                                    self.index = i;
-                                    self.preview = HistoryLoad::Idle;
-                                }
+                                continue;
                             }
-                        });
-                    }
-                    if !matched {
-                        ui.weak("No matching files");
-                    }
-                });
+                            matched = true;
+                            let desc = match f.status {
+                                'A' => "Added",
+                                'D' => "Deleted",
+                                'R' => "Renamed",
+                                'C' => "Copied",
+                                'T' => "Type changed",
+                                _ => "Modified",
+                            };
+                            let tip = if f.old != f.path {
+                                format!("{} → {}", f.old, f.path)
+                            } else {
+                                f.path.clone()
+                            };
+                            ui.horizontal(|ui| {
+                                let width = (ui.available_width() - 97.).max(85.);
+                                let label = format!("{}   {}", f.status, f.path);
+                                let select = ui
+                                    .add_sized(
+                                        [width, 26.],
+                                        egui::Button::new(label)
+                                            .selected(i == self.index)
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(format!("{desc} · {tip}"))
+                                    .clicked();
+                                if ui
+                                    .small_button(if i == self.index {
+                                        "Viewing"
+                                    } else {
+                                        "Preview"
+                                    })
+                                    .on_hover_text(desc)
+                                    .clicked()
+                                    || select
+                                {
+                                    if self.index != i {
+                                        self.index = i;
+                                        self.preview = HistoryLoad::Idle;
+                                    }
+                                }
+                            });
+                        }
+                        if !matched {
+                            ui.weak("No matching files");
+                        }
+                    });
+            }
         }
         ui.separator();
         let f = &self.files[self.index];
@@ -634,6 +852,72 @@ impl Commit {
 mod tests {
     use super::*;
     #[test]
+    fn asset_selection_opens_inline_in_changes_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| output(root, args).unwrap();
+        run(&["init"]);
+        let name = "sample.OBJ";
+        let save = |height| {
+            fs::write(
+                root.join(name),
+                format!("v 0 0 0\nv 1 0 0\nv 0 {height} 0\nf 1 2 3\n"),
+            )
+            .unwrap()
+        };
+        save(1);
+        run(&["add", name]);
+        run(&[
+            "-c",
+            "user.name=Example",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "sample",
+        ]);
+        let mut history = Commit::load(root, &run(&["rev-parse", "HEAD"])).unwrap();
+        save(2);
+        let mut dashboard = Dashboard::default();
+        dashboard.desk.paths.push(root.to_owned());
+        dashboard.desk.files = desk::changes(root);
+        let ctx = egui::Context::default();
+        for page in 0..3 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960., 820.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if page == 0 {
+                                dashboard.split_changes(ui)
+                            } else {
+                                history.show(ui, root, &mut Mode::Split, &mut (page == 2))
+                            }
+                        });
+                    },
+                );
+                if output.shapes.iter().any(
+                    |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Wireframe"),
+                ) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "No automatic viewer on page {page}"
+                );
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+    #[test]
     fn aligns_edits_and_resets_numbers_between_hunks() {
         let rows=parse("--- a/test\n+++ b/test\n@@ -10,2 +10,3 @@\n-old\n+new\n+extra\n same\n@@ -50 +51 @@\n--- literal\n+++ literal\n",false);
         assert_eq!(
@@ -650,6 +934,40 @@ mod tests {
         assert_eq!((rows[4].old, rows[4].new), (Some(11), Some(12)));
         assert_eq!((rows[6].old, rows[7].new), (Some(50), Some(51)));
         assert_eq!(parse("+new\n", true)[0].new, Some(1));
+    }
+
+    #[test]
+    fn copies_and_literal_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run = |args: &[&str]| output(p, args).unwrap();
+        run(&["init"]);
+        let save = || {
+            run(&["add", "-A"]);
+            run(&[
+                "-c",
+                "user.name=Example",
+                "-c",
+                "user.email=example@example.invalid",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                "test",
+            ]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let name = "İpek [1] $ &.bin";
+        fs::write(p.join(name), [0, 1, 2]).unwrap();
+        save();
+        fs::copy(p.join(name), p.join("copy.bin")).unwrap();
+        let id = save();
+        let c = Commit::load(p, &id).unwrap();
+        assert_eq!(c.files[0].status, 'C');
+        assert_eq!(c.files[0].old, name);
+        let preview = c.preview(p).unwrap();
+        assert_eq!(preview.sources[0].bytes(p, 1).unwrap(), [0, 1, 2]);
+        assert_eq!(preview.sources[1].bytes(p, 1).unwrap(), [0, 1, 2]);
+        assert!(preview.text.is_empty());
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub struct Extra {
     pub find: String,
     pub selected: String,
     detail: review::HistoryLoad<review::Commit>,
-    expanded: bool,
+    pub(crate) expanded: bool,
     pub login: String,
     pub account: String,
     pub timer: Option<Instant>,

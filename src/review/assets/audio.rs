@@ -1,0 +1,306 @@
+use super::*;
+use std::{
+    sync::mpsc::{sync_channel, SyncSender, TryRecvError},
+    time::Duration,
+};
+
+enum Control {
+    Pause(bool),
+    Volume(f32),
+    Seek(f32),
+    Speed(f32),
+    Heartbeat,
+}
+enum Status {
+    Position(f32, Option<f32>),
+    Error(&'static str),
+    Done,
+}
+struct Session {
+    side: usize,
+    tx: SyncSender<Control>,
+    rx: Receiver<Status>,
+    elapsed: f32,
+    duration: Option<f32>,
+    paused: bool,
+}
+pub(super) struct Audio {
+    session: Option<Session>,
+    volume: f32,
+    muted: bool,
+    matched: bool,
+    gains: [f32; 2],
+    offset: f32,
+    speed: f32,
+    linked: bool,
+    repeat: bool,
+    loop_start: f32,
+    loop_end: f32,
+    error: Option<&'static str>,
+}
+impl Default for Audio {
+    fn default() -> Self {
+        Self {
+            session: None,
+            volume: 0.5,
+            muted: false,
+            matched: false,
+            gains: [1.; 2],
+            offset: 0.,
+            speed: 1.,
+            linked: false,
+            repeat: false,
+            loop_start: 0.,
+            loop_end: 1.,
+            error: None,
+        }
+    }
+}
+impl Audio {
+    pub(super) fn set_default_volume(&mut self, value: u8) {
+        self.volume = f32::from(value.min(100)) / 100.;
+    }
+    pub(super) fn sync(&self, camera: &mut plot::Camera) {
+        camera.playhead = self.session.as_ref().map(|s| (s.side, s.elapsed));
+        if let Some((side, t)) = camera.seek.take() {
+            if let Some(s) = self.session.as_ref().filter(|s| s.side == side) {
+                let _ = s.tx.try_send(Control::Seek(t));
+            }
+        }
+    }
+    pub fn stop(&mut self) {
+        self.session = None
+    }
+    fn start(&mut self, side: usize, bytes: std::sync::Arc<[u8]>) {
+        self.error = None;
+        let (tx, controls) = sync_channel(16);
+        let (events, rx) = channel();
+        let volume = if self.muted {
+            0.
+        } else {
+            self.volume * self.gains[side]
+        };
+        let speed = self.speed;
+        let from = if self.linked {
+            self.session.as_ref().map_or(0., |s| {
+                (s.elapsed + self.offset * (side as f32 - s.side as f32)).max(0.)
+            })
+        } else {
+            0.
+        };
+        self.stop();
+        thread::spawn(move || {
+            use rodio::Source as _;
+            let bytes = if bytes.starts_with(b"FORM") {
+                let Some(wave) = aiff::wave(&bytes) else {
+                    let _ = events.send(Status::Error("Unsupported AIFF encoding"));
+                    return;
+                };
+                std::sync::Arc::<[u8]>::from(wave)
+            } else {
+                bytes
+            };
+            let Ok(decoder) = rodio::Decoder::try_from(std::io::Cursor::new(bytes)) else {
+                let _ = events.send(Status::Error("Unsupported or corrupt audio"));
+                return;
+            };
+            let duration = decoder.total_duration().map(|d| d.as_secs_f32());
+            let Ok(device) = rodio::DeviceSinkBuilder::open_default_sink() else {
+                let _ = events.send(Status::Error("Audio output device unavailable"));
+                return;
+            };
+            let player = rodio::Player::connect_new(device.mixer());
+            player.set_volume(volume);
+            player.set_speed(speed);
+            player.append(decoder);
+            if from > 0. {
+                let pos = from.min(duration.unwrap_or(from));
+                if player.try_seek(Duration::from_secs_f32(pos)).is_err() {
+                    let _ = events.send(Status::Error("Cannot link position for this stream"));
+                    return;
+                }
+            }
+            loop {
+                if player.empty() {
+                    let _ = events.send(Status::Done);
+                    break;
+                }
+                if events
+                    .send(Status::Position(player.get_pos().as_secs_f32(), duration))
+                    .is_err()
+                {
+                    break;
+                }
+                match controls.recv_timeout(Duration::from_millis(900)) {
+                    Ok(Control::Pause(true)) => player.pause(),
+                    Ok(Control::Pause(false)) => player.play(),
+                    Ok(Control::Speed(v)) => player.set_speed(v),
+                    Ok(Control::Volume(v)) => player.set_volume(v),
+                    Ok(Control::Seek(s)) => {
+                        if player.try_seek(Duration::from_secs_f32(s)).is_err() {
+                            let _ =
+                                events.send(Status::Error("Seeking unavailable for this stream"));
+                            break;
+                        }
+                    }
+                    Ok(Control::Heartbeat) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        self.session = Some(Session {
+            side,
+            tx,
+            rx,
+            elapsed: 0.,
+            duration: None,
+            paused: false,
+        })
+    }
+    pub fn show(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+        let mut done = false;
+        let mut restart = None;
+        if let Some(session) = &mut self.session {
+            loop {
+                match session.rx.try_recv() {
+                    Ok(Status::Position(t, len)) => {
+                        session.elapsed = t;
+                        session.duration = len
+                    }
+                    Ok(Status::Error(msg)) => {
+                        self.error = Some(msg);
+                        done = true;
+                        break;
+                    }
+                    Ok(Status::Done) if self.repeat => {
+                        restart = Some(session.side);
+                        break;
+                    }
+                    Ok(Status::Done) | Err(TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if done {
+            self.stop()
+        }
+        if let Some(side) = restart {
+            self.stop();
+            self.start(side, sides[side].bytes.clone());
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.linked, "Keep time");
+            if self.linked{ui.add(egui::DragValue::new(&mut self.offset).speed(0.01).range(-60.0..=60.0).prefix("After offset ").suffix(" s"));}
+            ui.checkbox(&mut self.repeat, "Loop");
+            let old=self.gains;
+            let db=sides.each_ref().map(|side|side.fields.get("RMS")?.strip_suffix(" dBFS")?.parse::<f32>().ok());
+            if let [Some(a),Some(b)]=db{
+                ui.checkbox(&mut self.matched,"Match RMS").on_hover_text("Attenuate the louder decoded sample. This does not measure perceived loudness.");
+                self.gains=if self.matched{gains(a,b)}else{[1.;2]};
+            }else{self.gains=[1.;2]}
+            if ui.checkbox(&mut self.muted, "Mute").changed()||old!=self.gains {
+                if let Some(s) = &self.session {
+                    let _ =
+                        s.tx.try_send(Control::Volume(if self.muted { 0. } else { self.volume*self.gains[s.side] }));
+                }
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.speed, 0.25..=2.).suffix("×"))
+                .changed()
+            {
+                if let Some(s) = &self.session {
+                    let _ = s.tx.try_send(Control::Speed(self.speed));
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (i, s) in sides.iter().enumerate() {
+                if s.bytes.is_empty() || !s.capabilities.audio {
+                    continue;
+                }
+                if ui
+                    .selectable_label(
+                        self.session.as_ref().is_some_and(|a| a.side == i),
+                        ["▶ Before", "▶ After"][i],
+                    )
+                    .clicked()
+                {
+                    self.start(i, s.bytes.clone());
+                }
+            }
+            if let Some(session) = &mut self.session {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                let _ = session.tx.try_send(Control::Heartbeat);
+                if ui
+                    .button(if session.paused { "Resume" } else { "Pause" })
+                    .clicked()
+                {
+                    session.paused = !session.paused;
+                    let _ = session.tx.try_send(Control::Pause(session.paused));
+                }
+                if ui.button("Stop").clicked() {
+                    done = true
+                }
+                if let Some(len) = session.duration.filter(|v| v.is_finite() && *v > 0.) {
+                    if self.repeat {
+                        ui.add(
+                            egui::Slider::new(&mut self.loop_start, 0.0..=self.loop_end - 0.01)
+                                .text("Start")
+                                .custom_formatter(|v, _| format!("{:.2}s", v * len as f64)),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.loop_end, self.loop_start + 0.01..=1.)
+                                .text("End")
+                                .custom_formatter(|v, _| format!("{:.2}s", v * len as f64)),
+                        );
+                        if !session.paused
+                            && (session.elapsed >= len * self.loop_end
+                                || session.elapsed < len * self.loop_start - 0.02)
+                        {
+                            session.elapsed = len * self.loop_start;
+                            let _ = session.tx.try_send(Control::Seek(session.elapsed));
+                        }
+                    }
+                    if ui
+                        .add(egui::Slider::new(&mut session.elapsed, 0.0..=len).suffix(" s"))
+                        .changed()
+                    {
+                        let _ = session.tx.try_send(Control::Seek(session.elapsed));
+                    }
+                } else {
+                    ui.label(format!("{:.1} s", session.elapsed));
+                }
+            }
+            if ui
+                .add(egui::Slider::new(&mut self.volume, 0.0..=1.0).text("Volume"))
+                .changed()
+            {
+                if let Some(session) = &self.session {
+                    let _ = session.tx.try_send(Control::Volume(if self.muted {
+                        0.
+                    } else {
+                        self.volume * self.gains[session.side]
+                    }));
+                }
+            }
+            if let Some(msg) = self.error {
+                ui.weak(msg);
+            }
+        });
+        if done {
+            self.stop()
+        }
+    }
+}
+
+fn gains(a: f32, b: f32) -> [f32; 2] {
+    [a, b].map(|db| 10f32.powf((a.min(b) - db) / 20.).clamp(0., 1.))
+}
+#[test]
+fn attenuates_only() {
+    assert_eq!(gains(-20., -20.), [1., 1.]);
+    assert_eq!(gains(-20., 0.), [1., 0.1]);
+}
