@@ -67,6 +67,8 @@ pub struct Native {
     #[cfg(windows)]
     light_taskbar: bool,
     #[cfg(windows)]
+    icon_size: u32,
+    #[cfg(windows)]
     checked: Instant,
     filters: Vec<tray_icon::menu::MenuItem>,
     counts: Counts,
@@ -121,8 +123,12 @@ impl Native {
         let light_taskbar = light_taskbar();
         #[cfg(not(windows))]
         let light_taskbar = false;
-        let pixels = template_pixels(light_taskbar);
-        let icon = Icon::from_rgba(pixels, 128, 128).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let icon_size = small_icon_size();
+        #[cfg(not(windows))]
+        let icon_size = 128;
+        let pixels = template_pixels(light_taskbar, icon_size);
+        let icon = Icon::from_rgba(pixels, icon_size, icon_size).map_err(|e| e.to_string())?;
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| trigger(&ctx, &ev.id.0)));
         let builder = TrayIconBuilder::new();
         #[cfg(target_os = "macos")]
@@ -140,6 +146,8 @@ impl Native {
             #[cfg(windows)]
             light_taskbar,
             #[cfg(windows)]
+            icon_size,
+            #[cfg(windows)]
             checked: Instant::now(),
             filters,
             counts,
@@ -150,10 +158,14 @@ impl Native {
         if self.checked.elapsed() >= Duration::from_secs(3) {
             self.checked = Instant::now();
             let light = light_taskbar();
-            if light != self.light_taskbar {
-                if let Ok(icon) = tray_icon::Icon::from_rgba(template_pixels(light), 128, 128) {
+            let size = small_icon_size();
+            if light != self.light_taskbar || size != self.icon_size {
+                if let Ok(icon) =
+                    tray_icon::Icon::from_rgba(template_pixels(light, size), size, size)
+                {
                     if self._icon.set_icon(Some(icon)).is_ok() {
                         self.light_taskbar = light;
+                        self.icon_size = size;
                     }
                 }
             }
@@ -177,15 +189,21 @@ impl ksni::Tray for Linux {
         "Ilmek".into()
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let mut data = template_pixels(self.0.system_theme() == Some(egui::Theme::Light));
-        for px in data.chunks_exact_mut(4) {
-            px.rotate_right(1)
-        }
-        vec![ksni::Icon {
-            width: 128,
-            height: 128,
-            data,
-        }]
+        let light = self.0.system_theme() == Some(egui::Theme::Light);
+        [16, 20, 22, 24, 32, 48, 64, 128]
+            .into_iter()
+            .map(|size| {
+                let mut data = template_pixels(light, size);
+                for px in data.chunks_exact_mut(4) {
+                    px.rotate_right(1)
+                }
+                ksni::Icon {
+                    width: size as i32,
+                    height: size as i32,
+                    data,
+                }
+            })
+            .collect()
     }
     fn activate(&mut self, _: i32, _: i32) {
         trigger(&self.0, "show")
@@ -736,11 +754,32 @@ fn light_taskbar() -> bool {
     status == 0 && light != 0
 }
 
-fn template_pixels(light: bool) -> Vec<u8> {
+#[cfg(windows)]
+fn small_icon_size() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    // SAFETY: SM_CXSMICON is a valid system metric and takes no pointers.
+    unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 128) as u32
+}
+
+fn template_pixels(light: bool, size: u32) -> Vec<u8> {
+    use image::{imageops, GrayImage};
+    // Filter only the macOS mask so the loop stays open at small tray sizes.
+    let mask =
+        GrayImage::from_raw(128, 128, include_bytes!("../assets/tray.alpha").to_vec()).unwrap();
+    let mask = if size == 128 {
+        mask
+    } else {
+        imageops::resize(&mask, size, size, imageops::FilterType::Lanczos3)
+    };
     let ink = if light { 15 } else { 255 };
-    include_bytes!("../assets/tray.alpha")
+    mask.as_raw()
         .iter()
-        .flat_map(|&alpha| [ink, ink, ink, alpha])
+        .flat_map(|&alpha| {
+            // tray-icon passes the color channels directly to Win32 CreateIcon.
+            #[cfg(windows)]
+            let ink = ((ink as u16 * alpha as u16 + 127) / 255) as u8;
+            [ink, ink, ink, alpha]
+        })
         .collect()
 }
 fn tray_defaults(app: &Dashboard, action: &str) -> Defaults {
@@ -837,14 +876,30 @@ fn desktop_flare_has_a_graphite_tile() {
 }
 
 #[test]
+fn small_tray_icons_keep_the_loop_and_both_nodes() {
+    for size in [16, 20, 22, 24, 32, 48, 64] {
+        let pixels = template_pixels(false, size);
+        let n = size as usize;
+        let alpha = |x: usize, y: usize| pixels[4 * ((y * n / 128) * n + x * n / 128) + 3];
+        assert_eq!(pixels.len(), n * n * 4);
+        assert!(alpha(64, 42) < 32 && alpha(64, 100) < 32);
+        for (x, y) in [(64, 21), (36, 100), (92, 100)] {
+            assert!(alpha(x, y) > 128, "size {size} at {x},{y}");
+        }
+    }
+}
+
+#[test]
 fn monochrome_menu_icon() {
-    let rgba = template_pixels(false);
-    let dark = template_pixels(true);
+    let rgba = template_pixels(false, 128);
+    let dark = template_pixels(true, 128);
     assert!(rgba
         .chunks_exact(4)
         .zip(dark.chunks_exact(4))
-        .all(|(a, b)| a[3] == b[3] && b[..3] == [15; 3]));
-    assert!(rgba.chunks_exact(4).all(|p| p[0..3] == [255, 255, 255]));
+        .all(|(a, b)| a[3] == b[3] && (b[3] != 255 || b[..3] == [15; 3])));
+    assert!(rgba
+        .chunks_exact(4)
+        .all(|p| p[0..3] == [if cfg!(windows) { p[3] } else { 255 }; 3]));
     assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
     assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
     let alpha = |x: usize, y: usize| rgba[(y * 128 + x) * 4 + 3];
