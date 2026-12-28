@@ -6,7 +6,7 @@ pub(crate) struct Summary {
 }
 impl Summary {
     pub fn toggle(&mut self, ui: &mut Ui) {
-        if ui.toggle_value(&mut self.open, "Asset summary").clicked() {
+        if ui.switch(&mut self.open, "Asset summary").clicked() {
             self.load = Default::default()
         }
     }
@@ -39,6 +39,20 @@ fn analyse(
     pairs: Vec<[Source; 2]>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<String, String> {
+    let all = stored_sizes(root, pairs.iter().flatten(), cancelled)?;
+    let mut totals = [0u64; 2];
+    let mut missing = 0;
+    for (i, size) in all.into_iter().enumerate() {
+        if let Some(n) = size {
+            totals[i % 2] = totals[i % 2].saturating_add(n)
+        } else {
+            missing += 1
+        }
+    }
+    let stored = format!(
+        "Stored bytes · {} → {} · {missing} unavailable",
+        totals[0], totals[1]
+    );
     let mut metrics = BTreeMap::<&str, [u64; 2]>::new();
     let mut lfs = 0;
     let mut unsupported = 0;
@@ -124,7 +138,7 @@ fn analyse(
     }
     if seen == 0 {
         return Ok(format!(
-            "No registered previews · {unsupported} other paths."
+            "{stored}\nNo registered previews · {unsupported} other paths."
         ));
     }
     let names = counts
@@ -132,7 +146,7 @@ fn analyse(
         .map(|(k, v)| format!("{v} {k}"))
         .collect::<Vec<_>>()
         .join(" · ");
-    let mut text=format!("{names}\n{} added · {} modified or renamed · {} deleted\n{} → {} bytes ({:+} bytes) · {sampled}/{seen} measured · {unavailable} unavailable",change[0],change[1],change[2],sizes[0],sizes[1],sizes[1]-sizes[0]);
+    let mut text=format!("{stored}\n{names}\n{} added · {} modified or renamed · {} deleted\n{} → {} bytes ({:+} bytes) · {sampled}/{seen} measured · {unavailable} unavailable",change[0],change[1],change[2],sizes[0],sizes[1],sizes[1]-sizes[0]);
     text += &format!(" · {lfs} unavailable LFS · {unsupported} other paths");
     if !metrics.is_empty() {
         text += "\nSampled totals · Before → After (reported values only)";
@@ -160,4 +174,65 @@ fn reports_structured_samples_and_cancellation() {
     let pairs = vec![[Source::Absent, Source::Disk("rows.csv".into())]];
     assert!(analyse(dir.path(), pairs.clone(), &|| true).is_err());
     assert!(describe(dir.path(), pairs).contains("table rows  0 → 2"));
+}
+
+// Query stored object sizes without decoding or resolving LFS pointers.
+pub(super) fn stored_sizes<'a>(
+    root: &Path,
+    sources: impl Iterator<Item = &'a Source>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Option<u64>>, String> {
+    let mut sizes = vec![];
+    let mut specs = vec![];
+    let mut indexes = vec![];
+    let mut bytes = 0;
+    let flush =
+        |specs: &mut Vec<String>, indexes: &mut Vec<usize>, sizes: &mut Vec<Option<u64>>| {
+            if !specs.is_empty() {
+                if let Ok(results) = assets::blob_sizes(root, specs, cancelled) {
+                    for (i, n) in indexes.iter().zip(results) {
+                        sizes[*i] = n;
+                    }
+                }
+                specs.clear();
+                indexes.clear();
+            }
+        };
+    for source in sources {
+        if cancelled() {
+            return Err("Size lookup cancelled".into());
+        }
+        let size = match source {
+            Source::Absent => Some(0),
+            Source::Disk(file) => Source::open_regular(root, file)
+                .ok()
+                .and_then(|f| f.metadata().ok())
+                .map(|m| m.len()),
+            Source::Blob(spec) => {
+                if !spec.contains(['\r', '\n', '\0']) && spec.len() <= 4096 {
+                    if bytes + spec.len() + 1 > 8192 || specs.len() == 128 {
+                        flush(&mut specs, &mut indexes, &mut sizes);
+                        bytes = 0;
+                    }
+                    indexes.push(sizes.len());
+                    specs.push(spec.clone());
+                    bytes += spec.len() + 1;
+                }
+                None
+            }
+        };
+        sizes.push(size);
+    }
+    flush(&mut specs, &mut indexes, &mut sizes);
+    if cancelled() {
+        return Err("Size lookup cancelled".into());
+    }
+    Ok(sizes)
+}
+#[test]
+fn totals_include_unsampled_and_unknown_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("sample.unknown"), "abc").unwrap();
+    let pairs = vec![[Source::Absent, Source::Disk("sample.unknown".into())]; 19];
+    assert!(describe(dir.path(), pairs).contains("Stored bytes · 0 → 57"));
 }

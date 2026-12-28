@@ -8,6 +8,7 @@
 <Directory Id="INSTALLDIR" Name="Ilmek">
 <Component Id="Client" Guid="A7EC3C08-D8A5-40F9-8C3B-1852D4523541">
 <File Id="ClientExe" Source="target\release\ilmek.exe"/>
+<File Id="ViewerNotices" Source="VIEWER-NOTICES.md"/>
 <File Id="IlmekLicense" Source="LICENSE"/>
 <File Id="EframeLicense" Source="vendor\eframe\LICENSE-APACHE"/>
 <File Id="EframeChanges" Source="vendor\eframe\LOCAL-CHANGES.md"/>

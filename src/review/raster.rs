@@ -132,6 +132,54 @@ pub(super) fn texture(
     face: usize,
 ) -> Option<image::RgbaImage> {
     let le = |i: usize| Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize);
+    if face == 6 {
+        if !data.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n")
+            || le(36)? != 6
+            || le(20)? != le(24)?
+            || mip >= 15
+        {
+            return None;
+        }
+        let edge = (le(20)? >> mip).max(1);
+        let width = edge.saturating_mul(4).clamp(64, 1024);
+        let pixels = edge
+            .checked_mul(edge)?
+            .checked_mul(6)?
+            .checked_add(width * width / 2)?;
+        if pixels > super::settings::current().raster_limit() as usize / 4 {
+            return None;
+        }
+        let faces = (0..6)
+            .map(|i| texture(data, mip, layer, i))
+            .collect::<Option<Vec<_>>>()?;
+        let w = width as u32;
+        return Some(image::RgbaImage::from_fn(w, w / 2, |x, y| {
+            let (sin, cos) =
+                ((x as f32 + 0.5 - w as f32 / 2.) * std::f32::consts::TAU / w as f32).sin_cos();
+            let (up, radius) =
+                ((w as f32 / 4. - y as f32 - 0.5) * std::f32::consts::TAU / w as f32).sin_cos();
+            let (x, y, z) = (sin * radius, up, cos * radius);
+            let (face, u, v, m) = if x.abs() >= y.abs().max(z.abs()) {
+                if x >= 0. {
+                    (0, -z, -y, x)
+                } else {
+                    (1, z, -y, -x)
+                }
+            } else if y.abs() >= z.abs() {
+                if y >= 0. {
+                    (2, x, z, y)
+                } else {
+                    (3, x, -z, -y)
+                }
+            } else if z >= 0. {
+                (4, x, -y, z)
+            } else {
+                (5, -x, -y, -z)
+            };
+            let coord = |a: f32| (((a / m + 1.) * 0.5 * edge as f32) as u32).min(edge as u32 - 1);
+            *faces[face].get_pixel(coord(u), coord(v))
+        }));
+    }
     let (w, h, channels, start, stride, bgra) = if data.starts_with(b"\xabKTX 11\xbb\r\n\x1a\n") {
         if le(12)? != 0x04030201
             || le(16)? != 0x1401
@@ -277,6 +325,9 @@ fn array_cube_mips() {
     }
     d[172..].copy_from_slice(&[10, 20, 30, 255]);
     assert_eq!(texture(&d, 1, 1, 5).unwrap().as_raw(), &[10, 20, 30, 255]);
+    let panorama = texture(&d, 1, 1, 6).unwrap();
+    assert_eq!(panorama.get_pixel(0, 16).0, [10, 20, 30, 255]);
+    assert_eq!(panorama.get_pixel(32, 16).0, [0; 4]);
     assert!(texture(&d, 1, 2, 0).is_none());
     assert!(texture(&d, 2, 0, 0).is_none());
 }

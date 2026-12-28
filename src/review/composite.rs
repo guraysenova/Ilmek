@@ -13,7 +13,8 @@ pub(super) fn png(data: &[u8]) -> Option<Vec<u8>> {
 pub(super) fn member(data: &[u8], wanted: &[u8], limit: usize) -> Option<Vec<u8>> {
     let end = data.windows(4).rposition(|w| w == b"PK\x05\x06")?;
     let header = data.get(end..end + 22)?;
-    let mut dir = data.get(long(header, 16)?..end)?;
+    let start = long(header, 16)?;
+    let mut dir = data.get(start..end)?;
     let count = short(header, 10)?;
     if count > 4096 || short(header, 4)? != 0 || short(header, 6)? != 0 {
         return None;
@@ -27,14 +28,14 @@ pub(super) fn member(data: &[u8], wanted: &[u8], limit: usize) -> Option<Vec<u8>
             let size = long(dir, 24)?;
             let method = short(dir, 10)?;
             let packed = long(dir, 20)?;
-            if size > limit
+            if size > limit.min(32 * 1024 * 1024)
                 || size > packed.saturating_mul(1024).max(64 * 1024)
                 || short(dir, 8)? & 0x41 != 0
                 || (long(dir, 38)? >> 16) & 0xf000 == 0xa000
             {
                 return None;
             }
-            let local = data.get(long(dir, 42)?..)?;
+            let local = data.get(long(dir, 42)?..start)?;
             if !local.starts_with(b"PK\x03\x04")
                 || short(local, 6)? & 0x41 != 0
                 || short(local, 8)? != method
@@ -106,6 +107,12 @@ fn stored_member_and_bad_crc() {
         zip[at] = 0;
     }
     assert!(member(&zip, name, 1).is_none());
+    let mut inflated = zip.clone();
+    inflated[pos + 24..pos + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(member(&inflated, name, usize::MAX).is_none());
+    inflated[pos + 24..pos + 28].copy_from_slice(&1000000u32.to_le_bytes());
+    inflated[pos + 20..pos + 24].copy_from_slice(&1u32.to_le_bytes());
+    assert!(member(&inflated, name, usize::MAX).is_none());
     zip[pos + 16] ^= 1;
     assert!(png(&zip).is_none());
 }

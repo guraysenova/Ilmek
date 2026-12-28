@@ -7,10 +7,17 @@ pub(super) struct Revision {
     thumbnail: HistoryLoad<egui::ColorImage>,
     texture: Option<egui::TextureHandle>,
 }
+#[cfg(test)]
 pub(super) fn revisions(root: &Path, file: &str) -> Result<Vec<Revision>, String> {
-    let result = git(root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args([
+    revisions_scan(root, file, &|| false)
+}
+fn revisions_scan(
+    root: &Path,
+    file: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Revision>, String> {
+    let result = process::collect(
+        preview_git(root).env("GIT_NO_LAZY_FETCH", "1").args([
             "--literal-pathspecs",
             "log",
             "--no-show-signature",
@@ -22,9 +29,10 @@ pub(super) fn revisions(root: &Path, file: &str) -> Result<Vec<Revision>, String
             "--format=%H %as %an · %s",
             "--",
             file,
-        ])
-        .output()
-        .map_err(|_| "Could not read local history.")?;
+        ]),
+        2 * 1024 * 1024,
+        cancelled,
+    )?;
     if !result.status.success() {
         return Err("File history unavailable.".into());
     }
@@ -45,10 +53,18 @@ pub(super) fn revisions(root: &Path, file: &str) -> Result<Vec<Revision>, String
         })
         .collect())
 }
+#[cfg(test)]
 fn followed(root: &Path, file: &str, start: &str) -> Result<Vec<Revision>, String> {
-    let result = git(root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .args([
+    followed_scan(root, file, start, &|| false)
+}
+fn followed_scan(
+    root: &Path,
+    file: &str,
+    start: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Revision>, String> {
+    let result = process::collect(
+        preview_git(root).env("GIT_NO_LAZY_FETCH", "1").args([
             "--literal-pathspecs",
             "log",
             "--no-show-signature",
@@ -63,9 +79,10 @@ fn followed(root: &Path, file: &str, start: &str) -> Result<Vec<Revision>, Strin
             start,
             "--",
             file,
-        ])
-        .output()
-        .map_err(|_| "Cannot read file history")?;
+        ]),
+        2 * 1024 * 1024,
+        cancelled,
+    )?;
     if !result.status.success() {
         return Err("No history from this revision".into());
     }
@@ -105,17 +122,16 @@ pub(super) fn exact_pair(
         if !(7..=64).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Enter two commit IDs (7–64 hexadecimal digits).".into());
         }
-        let result = git(root)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .args([
+        let result = process::collect(
+            preview_git(root).args([
                 "rev-parse",
                 "--verify",
                 "--end-of-options",
                 &format!("{id}^{{commit}}"),
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
+            ]),
+            128,
+            &|| false,
+        )?;
         let hash = String::from_utf8_lossy(&result.stdout).trim().to_owned();
         if !result.status.success()
             || !matches!(hash.len(), 40 | 64)
@@ -151,9 +167,18 @@ pub(super) struct Timeline {
     inspector: Option<Box<Inspector>>,
 }
 impl Timeline {
-    pub fn draw(&mut self, ui: &mut Ui, root: &Path, source: &Source, image: bool, height: f32) {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        tools: &mut Ui,
+        root: &Path,
+        source: &Source,
+        image: bool,
+        height: f32,
+    ) {
+        chrome::heading(tools, "Revision history");
         let file = source.name();
-        if ui
+        if tools
             .checkbox(&mut self.follow, "Follow renames from this commit or HEAD")
             .changed()
         {
@@ -162,7 +187,7 @@ impl Timeline {
                 ..Default::default()
             };
         }
-        ui.collapsing("Compare commit IDs", |ui| {
+        tools.collapsing("Compare commit IDs", |ui| {
             ui.weak(
                 "Use local commit IDs at this exact path. Choose Follow renames for moved files.",
             );
@@ -170,13 +195,13 @@ impl Timeline {
                 ui.horizontal(|ui| {
                     ui.label(label);
                     ui.add(
-                        egui::TextEdit::singleline(id)
+                        chrome::field(id)
                             .char_limit(64)
                             .desired_width(ui.available_width()),
                     );
                 });
             }
-            ui.horizontal_wrapped(|ui| {
+            chrome::bar(ui, |ui| {
                 if ui.button("Compare").clicked() {
                     *self = Self {
                         ids: self.ids.clone(),
@@ -207,13 +232,13 @@ impl Timeline {
         let name = file.to_owned();
         let ids = self.ids.clone();
         let exact = self.exact;
-        let Some(list) = self.list.get(ui, move || {
+        let Some(list) = self.list.request(ui, false, move |cancelled| {
             if exact {
                 exact_pair(&path, &name, ids)
             } else if follow {
-                followed(&path, &name, &start)
+                followed_scan(&path, &name, &start, cancelled)
             } else {
-                revisions(&path, &name)
+                revisions_scan(&path, &name, cancelled)
             }
         }) else {
             return;
@@ -230,12 +255,12 @@ impl Timeline {
         } else {
             "All refs · up to 64 revisions at this path · choose A and B"
         });
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Older B").clicked() {
+        chrome::bar(tools, |ui| {
+            if ui.button("Older B").clicked() {
                 self.selected[1] = (self.selected[1] + 1).min(list.len() - 1);
                 self.slideshow = false;
             }
-            if ui.small_button("Newer B").clicked() {
+            if ui.button("Newer B").clicked() {
                 self.selected[1] = self.selected[1].saturating_sub(1);
                 self.slideshow = false;
             }
@@ -246,7 +271,7 @@ impl Timeline {
                 ui.weak("Reduced motion · use Older or Newer");
             } else if list.len() > 1 {
                 let now = ui.input(|i| i.time);
-                if ui.toggle_value(&mut self.slideshow, "Slideshow").changed() {
+                if ui.switch(&mut self.slideshow, "Slideshow").changed() {
                     self.next_at = now;
                 }
                 if self.slideshow {
@@ -260,14 +285,49 @@ impl Timeline {
                         self.next_at = now + 4.;
                     }
                     ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(250));
+                        .request_repaint_after(std::time::Duration::from_secs_f64(
+                            (self.next_at - now).clamp(0.01, 4.),
+                        ));
                 }
             }
-            ui.toggle_value(&mut self.show_sizes, "Blob sizes");
-            if ui.small_button(if self.stats.is_some(){"Close statistics"}else{"Asset statistics"}).clicked(){
-                self.stats=if self.stats.is_some(){None}else{Some(HistoryLoad::Idle)};
+            ui.switch(&mut self.show_sizes, "Blob sizes");
+            if ui
+                .button(if self.stats.is_some() {
+                    "Close statistics"
+                } else {
+                    "Asset statistics"
+                })
+                .clicked()
+            {
+                self.stats = if self.stats.is_some() {
+                    None
+                } else {
+                    Some(HistoryLoad::Idle)
+                };
             }
-            if let Some(rev)=list.get(self.selected[1]){
+            if let Some(rev) = list.get(self.selected[1]) {
+                if ui.button("Open B commit").clicked() {
+                    self.slideshow = false;
+                    RevisionAction::Open(rev.hash.clone()).queue(ui, root);
+                }
+                if ui
+                    .add_enabled(
+                        restorable(&rev.path),
+                        egui::Button::new("Review restore B…").small(),
+                    )
+                    .on_hover_text(format!(
+                        "Open Recovery for {} at its historical path. Review before running.",
+                        rev.path
+                    ))
+                    .clicked()
+                {
+                    self.slideshow = false;
+                    RevisionAction::Restore {
+                        hash: rev.hash.clone(),
+                        path: rev.path.clone(),
+                    }
+                    .queue(ui, root);
+                }
                 if ui.add_enabled(!matches!(self.save,Some((_,_,HistoryLoad::Reading(..)))),egui::Button::new("Save B copy…")).on_hover_text("Save the exact Git blob as a new file. LFS pointer blobs remain pointers. Existing files are never replaced.").clicked(){
                     self.slideshow=false;
                     if let Some(dest)=rfd::FileDialog::new().set_file_name(format!("revision-{}.bin",&rev.hash[..8])).save_file(){
@@ -318,7 +378,7 @@ impl Timeline {
                     .max_height(126.)
                     .show(ui, |ui| {
                         for (i, label) in rows.iter().enumerate() {
-                            if ui.selectable_label(i == self.selected[1], label).clicked() {
+                            if ui.choice(i == self.selected[1], label).clicked() {
                                 self.selected[1] = i;
                                 self.slideshow = false;
                             }
@@ -332,7 +392,9 @@ impl Timeline {
                 .iter()
                 .map(|r| format!("{}:{}", r.hash, r.path))
                 .collect::<Vec<_>>();
-            if let Some(sizes) = self.sizes.get(ui, move || blob_sizes(&root, &specs)) {
+            if let Some(sizes) = self.sizes.request(ui, false, move |cancelled| {
+                blob_sizes(&root, &specs, cancelled)
+            }) {
                 let max = sizes.iter().flatten().max().copied().unwrap_or(1).max(1);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 42.),
@@ -381,7 +443,7 @@ impl Timeline {
         let visual =
             !options(ui.ctx()).no_thumbnails && gallery::picture(&Source::Disk(file.to_owned()));
         let mut visible = BTreeSet::new();
-        let tile_height = if visual { 115. } else { 50. };
+        let tile_height = if visual { 144. } else { 78. };
         ScrollArea::vertical()
             .id_salt("revisions")
             .max_height(tile_height + 6.)
@@ -398,13 +460,19 @@ impl Timeline {
                                     let path = root.to_owned();
                                     ui.allocate_ui(egui::vec2(ui.available_width(), 60.), |ui| {
                                         if rev.texture.is_none() {
-                                            if let Some(thumbnail) = rev
+                                            if rev
                                                 .thumbnail
                                                 .thumbnail(ui, move || thumb::thumbnail(&path, src))
+                                                .is_some()
                                             {
+                                                let HistoryLoad::Ready(Ok(thumbnail)) =
+                                                    std::mem::take(&mut rev.thumbnail)
+                                                else {
+                                                    return;
+                                                };
                                                 rev.texture = Some(ui.ctx().load_texture(
                                                     "revision",
-                                                    thumbnail.clone(),
+                                                    thumbnail,
                                                     Default::default(),
                                                 ));
                                             }
@@ -422,15 +490,13 @@ impl Timeline {
                                     .on_hover_text(format!("{}\n{}", rev.path, rev.label));
                                 ui.horizontal(|ui| {
                                     for (side, label) in ["A", "B"].iter().enumerate() {
-                                        if ui
-                                            .selectable_value(&mut self.selected[side], i, *label)
-                                            .clicked()
+                                        if ui.choose(&mut self.selected[side], i, *label).clicked()
                                         {
                                             self.slideshow = false;
                                         }
                                     }
                                     if ui
-                                        .small_button(&rev.hash[..8])
+                                        .button(&rev.hash[..8])
                                         .on_hover_text("Copy commit SHA")
                                         .clicked()
                                     {
@@ -473,47 +539,54 @@ impl Timeline {
             Box::new(viewer)
         });
         let image = image || inspector.discovered_image();
-        if !inspector.show(ui, root, &sources, height, image, false) && image {
+        inspector.navigate(ui, &sources, image, false);
+        if !inspector.content(ui, tools, root, &sources, height, image) && image {
+            if std::mem::take(&mut inspector.invalidate_image) {
+                self.pictures = None;
+                self.animation_checked = false;
+            }
             let pictures = self
                 .pictures
                 .get_or_insert_with(|| images::Images::load(root, &sources, ui.ctx()));
-            pictures.draw(ui, labels, height);
+            pictures.draw_with(ui, tools, labels, height);
             if pictures.animated && !self.animation_checked {
                 self.animation_checked = true;
                 inspector.open_animation();
                 ui.ctx().request_repaint();
             }
+        } else {
+            images::Images::suspend(&mut self.pictures)
         }
     }
 }
 
-fn blob_sizes(root: &Path, specs: &[String]) -> Result<Vec<Option<u64>>, String> {
-    if specs.iter().any(|s| s.contains(['\n', '\r'])) {
-        return Err("Cannot batch newline paths".into());
+pub(in crate::review) fn blob_sizes(
+    root: &Path,
+    specs: &[String],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Option<u64>>, String> {
+    let mut request = Vec::new();
+    for spec in specs {
+        if spec.contains(['\n', '\r', '\0'])
+            || spec.len() > 8192
+            || request.len() + spec.len() + 1 > 1024 * 1024
+        {
+            return Err("Invalid or oversized Git size request".into());
+        }
+        request.extend_from_slice(spec.as_bytes());
+        request.push(b'\n');
     }
-    let mut child = git(root)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .args(["cat-file", "--batch-check=%(objectsize)", "--buffer"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|_| "Git unavailable")?;
-    use std::io::Write;
-    let written = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{}\n", specs.join("\n")).as_bytes());
-    let result = child
-        .wait_with_output()
-        .map_err(|_| "Blob sizes unavailable")?;
+    let result = process::exchange(
+        preview_git(root).args(["cat-file", "--batch-check=%(objectsize)", "--buffer"]),
+        Some(request),
+        2 * 1024 * 1024,
+        cancelled,
+    )?;
     let sizes = String::from_utf8_lossy(&result.stdout)
         .lines()
         .map(|s| s.parse().ok())
         .collect::<Vec<_>>();
-    if written.is_err() || !result.status.success() || sizes.len() != specs.len() {
+    if !result.status.success() || sizes.len() != specs.len() {
         return Err("Blob sizes unavailable".into());
     }
     Ok(sizes)
@@ -546,7 +619,8 @@ fn paths_follow_renames() {
     assert_eq!(
         blob_sizes(
             temp.path(),
-            &["HEAD:new.obj".into(), "HEAD~1:old name.obj".into()]
+            &["HEAD:new.obj".into(), "HEAD~1:old name.obj".into()],
+            &|| false
         )
         .unwrap(),
         vec![Some(7), Some(7)]
@@ -585,4 +659,56 @@ fn historical_copy_never_replaces() {
     write_new(&p, b"first").unwrap();
     assert!(write_new(&p, b"second").is_err());
     assert_eq!(fs::read(&p).unwrap(), b"first");
+}
+
+// The action editor trims values and expands placeholders. Refuse paths that
+// would be changed by that transformation.
+fn restorable(path: &str) -> bool {
+    !path.is_empty()
+        && path.trim() == path
+        && !path.starts_with('-')
+        && !path.contains(['\0', '\n', '\r', '{', '}', '\\', ':'])
+        && path.split('/').all(|s| {
+            !matches!(s, "" | "." | "..")
+                && !s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git")
+        })
+}
+#[test]
+fn restore_preserves_literal_paths() {
+    assert!(restorable("art/[one] two.png"));
+    for path in [
+        "",
+        "../a",
+        "art/.git/config",
+        "/a",
+        "-n",
+        "a ",
+        "{repo}",
+        "a\nb",
+    ] {
+        assert!(!restorable(path));
+    }
+}
+
+#[test]
+fn missing_objects_do_not_block_pipes() {
+    let root = tempfile::tempdir().unwrap();
+    output(root.path(), &["init"]).unwrap();
+    let specs = vec![format!(":0:{}", "x".repeat(256)); 1024];
+    let result = blob_sizes(root.path(), &specs, &|| false).unwrap();
+    assert_eq!(result, vec![None; 1024]);
+}
+
+#[test]
+fn reject_invalid_size_batches_before_starting_git() {
+    let dir = tempfile::tempdir().unwrap();
+    for spec in ["a\nb".into(), "a\0b".into(), "x".repeat(8193)] {
+        assert!(blob_sizes(dir.path(), &[spec], &|| false)
+            .unwrap_err()
+            .contains("Invalid"));
+    }
+    assert_eq!(
+        blob_sizes(dir.path(), &["HEAD:x".into()], &|| true).unwrap_err(),
+        "Cancelled"
+    );
 }

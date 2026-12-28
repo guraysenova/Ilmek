@@ -21,9 +21,9 @@ mkdir -p "$stage/usr/share/icons/hicolor/scalable/apps"
 cp assets/ilmek.svg "$stage/usr/share/icons/hicolor/scalable/apps/ilmek.svg"
 python3 scripts/icon.py --linux "$stage/usr/share/icons/hicolor"
 install -d "$stage/usr/share/doc/ilmek"
-cp LICENSE vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$stage/usr/share/doc/ilmek/"
+cp LICENSE VIEWER-NOTICES.md vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$stage/usr/share/doc/ilmek/"
 tar -czf dist/Ilmek-Linux-x64.tar.gz -C "$stage/usr/bin" ilmek \
-    -C "$stage/usr/share/doc/ilmek" LICENSE LICENSE-APACHE LOCAL-CHANGES.md \
+    -C "$stage/usr/share/doc/ilmek" LICENSE LICENSE-APACHE VIEWER-NOTICES.md LOCAL-CHANGES.md \
     -C "$stage/usr/share/applications" ilmek.desktop \
     -C "$stage/usr/share/icons/hicolor/scalable/apps" ilmek.svg \
     -C "$stage/usr/share/icons/hicolor/512x512/apps" ilmek.png
@@ -43,7 +43,7 @@ Name: ilmek
 Version: $version
 Release: 1
 Summary: Desktop multi-repository Git client
-License: MIT AND Apache-2.0
+License: MIT AND Apache-2.0 AND BSD-3-Clause
 Requires: git
 %description
 Ilmek

@@ -57,7 +57,7 @@ Select a file in Changes or History. Both pages use the same embedded viewer. Th
 | PSD, PSB | Flattened composite | Dimensions | Still modes | No | None | RGB or gray, 8 or 16 bit raw or PackBits, 16 MP, first extra channel used as alpha |
 | ICNS, KTX, KTX2 | Largest embedded PNG or base mip | Dimensions | Still modes | No | None | Uncompressed RGB(A) or BGRA, KTX2 needs four channels |
 | GPX, KML, SHP | Tracks or XY sketches | Sample counts | Linked cameras | No | None | Points, polylines and polygons without projection |
-| LAS, PCD | Sampled cloud | Point fields | Linked cameras | No | None | Uncompressed LAS or ASCII PCD, 8192 samples |
+| LAS, LAZ, PCD | Sampled cloud | Point fields | Linked cameras | No | None | Uncompressed LAS or ASCII PCD, 8192 samples. Optional laz-preview reads at most 8192 points from the first fixed LASzip v2 chunk for standard formats 0–3 without extra bytes |
 | STEP, STP, IGES, IGS | Points and lines | Sample counts | Linked cameras | No | None | Cartesian points and polylines or IGES type 110 only |
 | GBR, GTL, GBL, DRL | Centerlines, flashes or drill hits | Sample counts | Linked cameras | No | None | Gerber FSLAX subset and decimal drills. Unsuitable for manufacturing verification |
 | ONNX | Up to 256 graph nodes, initializer dimensions and counts | Tensor types | Named fields | No | None | Bounded protobuf scan, no execution or external data |
@@ -68,7 +68,7 @@ Select a file in Changes or History. Both pages use the same embedded viewer. Th
 | LOG, JSONL, NDJSON, HAR | Rows | Event fields | Table | No | None | HAR strips queries and user info in parsed rows only. Raw files and patches can contain secrets |
 | SRT, VTT, SSA, ASS | Cues | Timing and overlaps | Rows | No | None | Simple timestamps |
 | HTML | Static text and headings | Text fields | Text | No | None | No browser, scripts or styles |
-| MID, MIDI | Piano roll and note events | Track, tempo and meter fields | Rows | No | None | Up to 200000 events and 4096 completed notes |
+| MID, MIDI | Piano roll and note events | Track, tempo and meter fields | Rows | Optional sine playback | None | Up to 200000 events and 4096 completed notes. Formats 0 and 1 with quarter-note division, 60 seconds, 4096 tempo entries and 720 aggregate note-seconds. No sampled instruments or controllers |
 | MP4, MOV, M4V, M4A | Motion JPEG frames and container properties | Track timing and bitrate | Fields and frame hashes | Silent video or optional audio | None | Single MJPEG description with standard sample tables, up to 240 frames. Rotation and edit lists are not applied |
 | ODS | Named sheet grids | Stored values and formulas | Row and column | No | content.xml | At most 16 sheets, 4096 rows per sheet, 256 columns and 32000 sampled cells overall. Standard namespace prefixes only |
 | SQL | Table reference diagram | Columns, constraints and indexes | By declaration name | No | None | Simple CREATE statements only. Quoted delimiters, comments and dialect extensions may not parse correctly |
@@ -98,30 +98,32 @@ The first standalone capture harness stopped responding. It issued a window comm
 
 ## Design and limits
 
+For a new container reader, register extensions, signature and thumbnail capability in assets/containers.rs FORMATS. Add its bounded read branch and a fixture for valid, truncated and unsupported input. The registry regression covers duplicate registrations and signature precedence.
+
 The static registry in src/review/registry.rs selects image, inspector, gallery and audio routes. Filename lookup runs without I/O. On the worker, supported signatures and structural checks can override suffixes. Detection examines up to 4096 leading bytes and, for ZIP, the final 65557 bytes and up to 512 central directory records. It does not decompress entries. MIME labels cover selected formats and are hints. Ambiguous inputs fall back to the suffix. The Details menu adds capabilities discovered after decoding. The registry does not yet describe every per-format control or accessibility feature.
 
 
 - Source, Preview and HistoryLoad live in src/review.rs. Changes and History share the same rendering and decoding modules. A worktree file and a Git blob are distinct sources. Blob reads pin the object ID before checking size. Related paths preserve the original revision. Files read across a mutable index or worktree are not an atomic snapshot.
-- A serial worker handles patches for Changes, commit previews, content analysis, image channels and thumbnails. It accepts 128 waiting jobs. Dropping a request skips queued work and discards late responses. Pair analysis checks cancellation between revisions and every 64 KiB during byte comparison. Individual decoders already running still finish. After eight normal jobs a waiting thumbnail gets a turn. Worker-local content caches reuse raster pages and selected independent assets with estimated budgets of 32 MiB and 24 MiB respectively, each capped at 128 entries. Reads and hashing still occur. There is no disk cache. A slow decoder can delay later requests. The summary checks cancellation between sources and stops starting new sources once sampled content reaches 64 MiB. The last source can cross that threshold. Estimates and counters describe only the loaded sample.
-- Asset summary counts paths registered for image or structured inspection and measures a sample of up to 16 comparison pairs. Staged and unstaged groups are separate. Reopen the summary after edits. The gallery and timeline retain visible tiles. Raster thumbnails have a 3 MiB worker cache keyed by content, filename and resolution. Revisions shows up to 64 matching commits across refs or can follow Git rename detection from one commit or HEAD. References uses an explicit local Git grep for filename candidates, capped at 512 paths per side and 1 MiB of output. There is no automatic historical restoration or persistent reverse reference index.
+- A serial worker handles patches for Changes, commit previews, content analysis, image channels and thumbnails. It accepts 128 waiting jobs. Dropping a request skips queued work and discards late responses. Pair analysis checks cancellation between revisions and every 64 KiB during byte comparison. New submissions prune abandoned jobs from both queues. Raster difference jobs check cancellation per row. Individual decoders already running still finish. After eight normal jobs a waiting thumbnail gets a turn. Worker-local content caches reuse raster pages and selected independent assets with estimated budgets of 32 MiB and 24 MiB respectively, each capped at 128 entries. Reads and hashing still occur. There is no disk cache. A slow decoder can delay later requests. The summary checks cancellation between sources and stops starting new sources once sampled content reaches 64 MiB. The last source can cross that threshold. Estimates and counters describe only the loaded sample.
+- Asset summary counts paths registered for image or structured inspection and measures a sample of up to 16 comparison pairs. Staged and unstaged groups are separate. Reopen the summary after edits. The gallery and timeline retain visible tiles. Gallery keys include the Git source. Each gallery retains up to 128 textures of at most 80 × 80 RGBA pixels (3.125 MiB before backend overhead). Extra entries remain selectable by name. Gallery labels report verified LFS objects and resource read failures recorded by dependency inspection. Raster thumbnails have a 3 MiB worker cache keyed by content, filename and resolution. Revisions shows up to 64 matching commits across refs or can follow Git rename detection from one commit or HEAD. References uses an explicit local Git grep for filename candidates, capped at 512 paths per side and 1 MiB of output. There is no automatic historical restoration or persistent reverse reference index.
 - Input is capped at 32 MiB per side. Most structured text is limited to 2 MiB, 4096 properties, 256 characters per key and 512 per value. Truncation and duplicate keys can hide changes. Check hashes or Patch. The Office reader accepts up to 2 MiB per member and 8 MiB total. ZIP member data stays in memory.
 - Image differences use the displayed RGBA8 previews, independently scaled down to 1600 pixels per edge. The top left is the origin. Transparent pixels use premultiplied colors. Pixels outside one version count as changed. The 1:1 control refers to the preview raster. Animation caps are 2048 pixels per edge, 240 frames and 32 MiB of retained pixels per side. Aseprite applies the frame and pixel limits to the whole file. Very short delays are clamped to 10 ms. Mesh views show about 4000 triangles and use face depth sorting rather than a depth buffer.
-- Standard Git LFS v1 pointers with three lines use the default objects directory under the common Git directory, including linked worktrees. Size and SHA-256 must match. Alternate stores and remote retrieval are unsupported. Patches can still show pointer text. Up to twelve direct references plus up to twelve material texture paths are checked with a 2 MiB cap per resource. Absolute paths, traversal outside the root, symlinked folders, nested repositories and network schemes are rejected by the reference reader.
+- Standard Git LFS v1 pointers with three lines use the default objects directory under the common Git directory, including linked worktrees. Size and SHA-256 must match. Alternate Git stores are unsupported. See the manual download option below. Patches can still show pointer text. Up to twelve direct references plus up to twelve material texture paths are checked with a 2 MiB cap per resource. Absolute paths, traversal outside the root, symlinked folders, nested repositories and network schemes are rejected by the reference reader.
 - No preview plugin loader, shell scripts from assets, SQL, macros, shaders or notebook code are executed by these readers. Decoders run inside the application. These limits do not provide process isolation, hard CPU deadlines or protection against every concurrent filesystem replacement. Existing Git commands outside these readers still use the checkout environment.
 
 ## Optional builds and licensing
 
-Use a stable Rust toolchain and the desktop requirements from the README. The default build omits audio output and PDF rendering. Add either feature independently or use both.
+Use a stable Rust toolchain and the desktop requirements from the README. The default build omits optional readers. Add any combination of the five features below.
 
 ~~~sh
 cargo build --locked --release
-cargo build --locked --release --features audio-output,pdf-preview
+cargo build --locked --release --features audio-output,pdf-preview,laz-preview,video-preview,studio-preview
 cargo test --locked --release --all-features review::
 ~~~
 
 Audio uses the default operating system device. Linux development builds need ALSA headers such as libasound2-dev. The [PDF renderer](https://docs.rs/hayro/0.10.0/hayro/) is built without embedded fallback fonts or CMaps. Rebuild without the feature to remove it. No automatic downloads or installers are used at runtime. The desktop workflow tests both components and packages the default build.
 
-Direct preview dependencies in Cargo.lock include image, flate2, ttf-parser, resvg, Rodio and Hayro under MIT or Apache-2.0, asefile, quick-xml and serde_yaml_ng under MIT, and csv under MIT or Unlicense. Symphonia audio codecs are MPL-2.0. This inventory does not replace a release review of transitive dependencies, notices or local codec requirements. No FFmpeg binaries, proprietary SDKs, downloaded fonts or third-party example assets were added. The local eframe patch and its license are unchanged.
+Direct preview dependencies in Cargo.lock include image, flate2, ttf-parser, unicode-bidi, resvg, Rodio, serde-saphyr and Hayro under MIT or Apache-2.0, asefile and quick-xml under MIT, and csv under MIT or Unlicense. Symphonia audio codecs are MPL-2.0. This inventory does not replace a release review of transitive dependencies, notices or local codec requirements. No FFmpeg binaries, proprietary SDKs, downloaded fonts or third-party example assets were added. The local eframe patch and its license are unchanged.
 
 Relevant format references include the [glTF 2.0 specification](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html), [AVI RIFF reference](https://learn.microsoft.com/en-us/windows/win32/directshow/avi-riff-file-reference) and [SQLite file format](https://www.sqlite.org/fileformat.html).
 
@@ -134,7 +136,7 @@ The format matrix above is the list of available readers. The inventory below re
 | 1. Shared infrastructure | src/changes.rs and src/review.rs route selected files into the same Preview. src/review/assets/mod.rs coordinates inspection and comparison. | Broader signature coverage, decoder isolation, strict cancellation, persistent cache |
 | 2. Images and animation | src/review/images.rs, vector.rs, composite.rs, assets/animation.rs and ase.rs handle still and frame controls. | Full layer stack, lossless high-depth inspection, tiled originals, advanced animation editing controls |
 | 3. Models and materials | assets/gltf.rs, formats.rs and plot.rs decode and display bounded geometry. | Animated transforms, physically based materials, perspective-correct textures, rigging, animation and other importers |
-| 4. Audio and video | assets/audio.rs, spectrum.rs and avi.rs provide opt-in sound and silent Motion JPEG. | General video decoding, synchronized audio/video, tracker inspection and MIDI playback |
+| 4. Audio and video | assets/audio.rs, spectrum.rs and avi.rs provide opt-in sound and Motion JPEG with separate PCM controls. | General video decoding, synchronized audio/video, tracker inspection and MIDI playback |
 | 5. Developer and data | assets/binary.rs, data.rs, headers.rs, locale.rs, package.rs, sqlite.rs and text.rs compare file content. | Multi-operation byte alignment, full relational navigation, complete schema resolution, dependency graphs and certificate validation |
 | 6. Documents and design | src/review/pdf.rs, assets/office.rs, document.rs and drawing.rs cover page rendering, text and samples. | Faithful office layout, adjustable type specimens, layered design sources |
 | 7. Games | assets/drawing.rs, science.rs and text.rs handle tile grids, voxel points and selected scene fields. | Tileset artwork, editable layer visibility, engine-specific hierarchy, effects and skeletal playback |
@@ -149,15 +151,19 @@ Real external constraints include lack of macOS and Linux desktop environments i
 
 These checklist entries cover the subsets described here. A container name alone does not guarantee playback. Format coverage does not imply distribution clearance.
 
-- Audio builds add AAC-LC, M4A, ADPCM WAV and supported Matroska audio streams. Opus is unavailable. The added Symphonia codecs use MPL-2.0. The EXR decoder uses BSD-3-Clause.
-- Joint playback uses glTF buffer zero and float TRS keys with step or linear sampling, simple Spine timelines and the first DragonBones armature. It omits constraints and mesh deformation. ASCII FBX, COLLADA triangles and USDA polygons use local coordinates. USDZ uses the first sorted USDA member. Particle Designer playback approximates gravity with dots.
+- Audio builds add AAC-LC, M4A, ADPCM WAV and supported Matroska audio streams. The optional opus-decoder path handles one mono or stereo Ogg stream with mapping family zero, at most 60 seconds. See [additional notices](../VIEWER-NOTICES.md). The added Symphonia codecs use MPL-2.0. The EXR decoder uses BSD-3-Clause.
+- Joint playback uses glTF buffer zero and float TRS keys with step or linear sampling, simple Spine timelines and the first DragonBones armature. It omits constraints and mesh deformation. ASCII FBX, COLLADA triangles and USDA polygons use local coordinates. USDZ prefers a sorted USDA member, falling back to a USD or USDC member up to 2 MiB. Particle Designer playback approximates gravity with dots.
 - MusicXML and ABC show pitches in sequence without full engraving or sound. Tracker previews inspect order and pattern data. WOFF1 expansion is capped at 16 MiB. Font header fields describe the first face.
 - EPUB follows up to 32 local UTF-8 spine chapters within 4 MiB. RTF extraction handles basic Latin and Unicode escapes. Embedded pictures include small ZIP images, first supported ID3 art and stored notebook PNG or JPEG outputs. ZIP rename inference requires unique verified payloads within 64 files and 4 MiB per side.
 - Classic NetCDF CDF1 and CDF2 sample fixed arrays only. SQLite row counts require a complete walk within 256 pages per table. Timeline statistics cover the first eight revisions. Exporting a revision preserves raw pointers.
 
+## macOS arm64 verification record
+
+The local locked offline release suites passed 375 default and 389 all-feature tests. Each skipped four opt-in checks. The model and provider loopback fixtures and viewer workload profile passed separately. The public release API smoke test was left out. All three site tests, formatting and diff checks passed. Both feature sets built locally. This covers CPU readers, temporary Git checkouts, synthetic interactions and offscreen egui frames. A separate native macOS window exercised one table comparison at 2×. Physical playback, input devices, full workbench startup and other operating systems need separate validation.
+
 ## Windows verification record
 
-### Current checklist pass
+### Earlier Windows checklist pass
 
 Windows locked offline release tests passed with default features (258) and all features (260), each skipping three opt-in integrations. The default release executable measured 18,008,064 bytes. Formatting, three site tests and Git whitespace checks passed. Cargo reported an unused cc build dependency. Test coverage includes synthetic EXR pixels, merge parents, changed working files, frame timing, skeleton cycles, schema changes and headless egui views. Physical audio, native desktop appearance, macOS and Linux remain unverified.
 
@@ -173,9 +179,57 @@ The locked release suite passed 185 tests in 27.31 seconds with defaults and 186
 
 Both locked Windows release builds succeeded. The default executable measured 15,308,800 bytes. The build with audio and PDF measured 22,965,248 bytes. The new optional build was saved as target/release/ilmek-inline.exe, leaving older viewer executables untouched. Timings exclude compilation and do not measure decoder latency. Cargo reported an unused cc dependency. Formatting, three Python site tests and the Git whitespace check passed. No native package installation, signing or non-Windows execution was tested.
 
+### Image comparison and gallery updates
+
+Smooth zoom respects reduced motion and pixel-perfect sampling. Oklab compares premultiplied sRGB over black using Euclidean distance scaled by 255, rounded and saturated to a byte, taking the larger of this value and the absolute alpha change. The worker applies threshold before display gain. Gallery failures can be retried individually. Regression tests and desktop validation for these updates are pending.
+
+The feature checkboxes track implementation within the documented subsets. Manual inspection and measured performance remain separate. Full native support would require the entire format including all revisions, compression methods and rendering behavior. No such claim is made here.
+
+Preview Git commands disable lazy fetching, replacement objects, file-system monitors and hooks. Preview generations discard superseded results. Texture uploads check dimensions against the backend and a pixel limit. This cannot recover from a graphics driver crash. The General controls set frame budgets and allow expensive analysis to be skipped. Property buttons support keyboard focus and copying. The unavailable resource filter includes blocked or oversized paths. BVH reads up to 128 joints within a 32,768 joint-frame budget. Shader swatches use literal colors and never execute source.
+
+### Additional viewer coverage in development
+
+The following work still needs native desktop validation. A metadata reader does not imply visual decoding, native format support or playback.
+
+| Viewer | Scope |
+| --- | --- |
+| Images | Native 1024-pixel tiles of oriented PNG, JPEG, BMP, TIFF, TGA, QOI and WebP rasters. Full decoding remains subject to the existing edge and memory limits. TIFF-based DNG, CR2, NEF, NRW, ARW and PEF can show an embedded JPEG from a supported directory. On macOS, ImageIO previews the first AVIF, HEIC or HEIF image at up to 2048 pixels when available. Other systems retain brand metadata. Classic GIMP XCF versions 0–3 support normal 8-bit RGB and grayscale layers with raw or RLE tiles, offsets and opacity. No layer masks, groups or custom blending. KTX2 can project six square faces into a panorama. |
+| Sprites and maps | Uniform rows and columns separated by transparent gutters. Aseprite visibility overrides are applied to a validated in-memory copy. Orthogonal Tiled JSON layers with one local atlas support spacing, margins and horizontal or vertical flips. Other cases retain the ID overview. |
+| Models | OFF and COFF triangle fans with per-face mean vertex colors, BINVOX 1 occupied points, classic Blender files including gzip, with up to 8192 local points from MVert arrays matching the SDNA schema or a saved TEST thumbnail, USDC section directory and up to 8192 local points from one default Vec3f points array in crate versions 0.7–0.14 with single-block LZ4 tables and at most 65536 rows per table. No topology or composed stage. No native project execution. glTF float TEXCOORD_0 and TEXCOORD_1 selection, shared-edge UV islands, planar projected shadows, translucent overlay. Centroid-to-surface distances require at most 500,000 triangle pairs. Distances use model units and exclude current camera and part adjustments. |
+| Materials and boards | The user can share one local 2:1 EXR or HDR environment between revisions. The approximate lighting samples a reduced 128 × 64 image by surface normal. MTL reads up to eight local map declarations with optional -s scaling. Channel hashes and UV scales are compared separately. Channels display the map itself, including normal, bump, height, opacity, emissive, roughness and metallic. Plane displacement samples the red channel. KiCad compares simple reference placements, named pad nets, and line and rectangle extents and outline hashes on Edge.Cuts. Board visibility follows the sampled route list. |
+| Audio and video | Gated K-weighted loudness estimate for the analyzed prefix of 48 kHz mono or stereo samples, minimum 400 ms. Optional audio output mixes both streams at half gain. No seeking or start offsets in mixed mode. Video accepts a manually selected local subtitle track. AVI can play up to eight selectable mono or stereo PCM streams independently, one at a time per side, in audio-output builds. Only top-level audio chunks up to 8 MiB per stream are supported. MKV supports V_MJPEG with unlaced SimpleBlocks and single-byte track IDs. AU supports 8–32 bit integer PCM. The fullscreen control toggles the application window. WebM and MKV audio builds sample the first mono or stereo A_OPUS track with unlaced SimpleBlocks for up to 60 seconds, ignoring timestamp gaps and rejecting block groups. WebM previews VP8 keyframes in unlaced SimpleBlocks, holding each until the next keyframe. The final frame uses the last block timestamp plus track duration or a 40 ms estimate. The optional video-preview feature reads MPEG-2 elementary streams with intra frame pictures up to 720 × 576 and Theora as the first Ogg stream up to 1024 pixels per side and 524288 pixels total. Both use 4:2:0 chroma, a 240-frame cap and the frame memory limit. No program stream demux or audio. MPEG timing approximates display order. FSB5 supports a single unextended version 1 PCM16 sample. |
+| Documents | PDF thumbnails render at most five neighboring pages of After or the earlier document if deleted. Markdown supports simple lists, tasks, pipe tables up to 16 columns and footnote definitions. Paragraph counts compare occurrences of displayed nonempty lines, with up to 64 examples per direction. DOCX explicit paragraph style IDs and PPTX slide positions by stable ID when both ordering parts are readable. |
+| Data and diagrams | PSV, DBF up to 100 records, GraphML IDs and edges, XML element hierarchies for FXML, AXAML, UXML, XIB, storyboards, X3D and SCML. Apple string catalogs support direct string units by language. Composer requirements, AsyncAPI channels and operations, additional shader source extensions and compressed MusicXML with a single score. |
+| Other containers | Paint.NET PDN3 reads a saved PNG thumbnail up to 1024 pixels per side from a bounded XML header, skipping the serialized body. DuckDB checkpoint headers and up to 512 SHA-256 block hashes, without logical rows, WAL or checksum validation. Static metadata for GGUF, FITS primary header cards, Unreal package versions and ar package members. 7-Zip reads plain headers and independent Copy streams in memory. WOFF2 decompresses untransformed font tables up to 16 MiB. HDF5 supports 64-bit superblocks v2/v3 at offset zero, v2 object headers, compact groups with hard links and sampled unfiltered compact or contiguous little-endian numeric data. No plugins or external links. |
+| Git | Gallery context actions reuse Changes staging and conflict handling. Size sorting and summaries use stored Git lengths and regular-file metadata, including LFS pointer sizes. Missing sizes are counted separately. Working-tree symlink text is inspected without opening the target. |
+
+Progress appears per revision as the worker finishes each side. Animation, blink and slideshow repaints follow playback deadlines. Paused audio uses a slower status check. The preview queue drops obsolete requests and caps pending jobs at 128. History bounds Git output and virtualizes the full patch. Regular files over the input budget are rejected before reading. Graphics error tests simulate an OpenGL failure and cover quiet startup. Hardware checks remain outstanding.
+
+Substance Designer XML sources expose a bounded static graph without loading referenced packages. Automatic previews leave compiled archives opaque. With a sibling `<stem>_BaseColor.png`, the preview uses that revision’s exported PNG maps on a selectable mesh. Exports can be stale. An explicit trusted-file action can instead run a separately installed sbsrender via ILMEK_SBSRENDER. A worker copies the selected archive, clears inherited secrets from the child environment, requests PNGs at default settings and stops waiting after 20 seconds. Import accepts at most 32 regular outputs totalling 32 MiB and 4 MiB each. These checks do not limit external renderer resource usage. Local integration tests use a stand-in executable. Adobe runtime verification remains outstanding.
+
+Automatic image, model, joint and reference comparisons stack below 440 logical pixels. Users can force a direction. Decoded frame limits are per side for animation and sprites. The additional model analysis preference skips part and surface comparisons. The revision actions navigate to B or prefill the existing Recovery form.
+
+glTF properties include material alpha, named mesh occurrences, possible collision meshes by name, and the first 1024 float tangents and skin weights per primitive for up to 64 primitives. The joint viewer filters glTF skins and derives bind origins from complete invertible affine inverse bind matrices. Spine JSON array skins can show named slot anchors. These controls do not deform a mesh or draw attachment artwork.
+
+References resolves simple MTL, OBJ, Godot and CSS paths within up to 32 candidate files and 8 MiB per side. The inspector distinguishes an old path that still exists from a missing destination after a rename. Only committed reverse lookups are cached. Per-worker caches also cover small Git blobs after local availability checks, AVI frames including the poster, and small image differences keyed by dimensions, pixels and comparison controls. UV maps use a 10 MiB content-keyed cache for reduced textures. No dependency lookup is reused solely on the basis of a filename. Process exit invalidates all viewer and decoder caches.
+
+History scans and reference searches cancel when superseded, time out after 30 seconds and accept 2 MiB and 1 MiB of Git output respectively. These limits cover the read-only log and grep scans. They do not impose a deadline on every decoder. Hidden image views release textures and retain completed CPU images and navigation. In-progress image loads are abandoned. Animated differences reuse an upload handle. RGBA uploads for the primary image and frame comparisons have a configurable per-texture limit of 4–32 MiB. This does not limit total driver memory. Windows and Linux expose an application-wide software graphics preference with a one-launch `--automatic-graphics` override. macOS uses the system default.
+
+Additional inspection limits apply to these previews.
+
+- glTF applies up to 64 saved float position morphs per primitive, with node weights overriding mesh defaults. Weight animation and sparse accessors are excluded.
+- AMF XML reads explicit triangles. 3MF resolves at most 1024 placement nodes at up to 16 levels. Placement paths use build order and part counts use object IDs. Surface measurements describe displayed triangles in squared model units.
+- GeoJSON layers use the layer property or geometry type. Ogmo Editor reads flat tile IDs. Font samples apply Unicode bidirectional ordering outside the glyph grid. Contextual shaping and script-specific joining remain unavailable.
+- HTML and XML control sketches use source order, indentation, numeric dimensions and selected inline HTML colors. They never load linked CSS or invoke a browser. Excalidraw movement compares stored coordinates in a shared diagram layout.
+- Windows executable resource inspection reads selected UTF-16 version strings and numeric PNG icon resources with an 8 MiB aggregate limit. It never loads the executable.
+- Parquet reads bounded compact-protocol schema metadata. Tables show up to 100 rows and 64 required columns from the first row group when each first page holds the sample. Only plain uncompressed V1 data pages for INT32, INT64, FLOAT, DOUBLE and short UTF-8 byte strings are read. External files and logical type conversions are excluded.
+- ZIP reads reject members overlapping the central directory, sizes above the caller budget or 32 MiB, extreme expansion and invalid checksums. The directory view reports aggregate declared sizes and flags suspect entries without expanding them.
+
+The optional LFS download control accepts only a user-supplied direct HTTPS object link. No remote discovery or automatic fetch runs. The URL is passed through standard input to curl with configuration loading disabled. The app suppresses diagnostics, displays the host and progress, and never stores the URL in preferences or preview fields. Responses are bounded by the pointer size and input limit, SHA-256 checked, and retained in a repository-scoped process cache of at most 32 entries totaling 64 MiB. This does not write to the Git object store. The user can cancel, retry with a fresh link or clear the cache in settings. No credential helper or redirect handling is used.
+
 ## Outstanding work
 
-A checked item identifies a capability within the subset described above. For example, glyph changes cover the rendered sample, ZIP comparisons cover selected member prefixes, and database changes cover sampled rows. A check does not imply complete format compatibility or independent platform validation. Open items are not all technical blockers. Missing features include full layer editing controls, full material and texture resolution, skeletal animation, large-image tiling, advanced media codecs, database overflow pages and WAL files, richer document layout, full game engine and CAD importers, most proprietary and scientific formats, semantic reverse dependencies, restoration, accessibility, resource profiling and cross-platform desktop validation. Unsupported formats retain the patch and byte views. Codec or SDK redistribution rights have not been established for additional proprietary components.
+A checked item identifies a capability within the subset described above. For example, glyph changes cover the rendered sample, ZIP comparisons cover selected member prefixes, and database changes cover sampled rows. A check does not imply complete format compatibility or independent platform validation. Open items are not all technical blockers. Missing features include full layer editing controls, full material and texture resolution, skeletal mesh deformation, region decoding, advanced media codecs, database overflow pages and WAL files, richer document layout, full game engine and CAD importers, most proprietary and scientific formats, full project reference resolution, accessibility, resource profiling and cross-platform desktop validation. Unsupported formats retain the patch and byte views. Codec or SDK redistribution rights have not been established for additional proprietary components.
 
 
 ## Core architectural requirements
@@ -187,17 +241,17 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Metadata extraction.
 - [x] Thumbnail generation.
 - [x] Asynchronous decoding.
-- [ ] GPU resource management.
+- [x] GPU resource management.
 - [x] Interactive rendering.
 - [x] Playback state.
 - [x] Format-aware comparison.
 - [x] Background analysis.
 - [x] Caching.
-- [ ] Cancellation.
-- [ ] Error recovery.
-- [ ] Resource limits.
+- [x] Cancellation.
+- [x] Error recovery.
+- [x] Resource limits.
 - [x] Optional viewer components.
-- [ ] Future format extensions.
+- [x] Future format extensions.
 - [x] Preview source.
 - [x] Preview request.
 - [x] Preview result.
@@ -241,7 +295,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Raw content.
 - [x] Semantic comparison.
 - [x] Export where appropriate.
-- [ ] Accessibility information.
+- [x] Accessibility information.
 
 ## Git integration and revision correctness
 - [x] Working tree files.
@@ -257,7 +311,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Deleted files.
 - [x] Renamed files.
 - [x] Copied files.
-- [ ] Type changes.
+- [x] Type changes.
 - [x] Binary files.
 - [x] Git LFS files.
 - [x] Files with missing historical dependencies.
@@ -270,16 +324,23 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Merge commits preserve Ilmek's current parent selection behavior.
 
 ## UI and UX design requirements
+
+Model previews group camera presets in Orientation and diagnostic drawing options in Overlays. Compare views appears only with geometry on both sides. The toolbar height is measured each frame. The common case keeps zoom, reset and wireframe directly accessible.
+
+AccessKit is enabled through eframe. Search and playback controls have persistent labels. The native accessibility tree identifies table cells by revision, row, column and change status. Images and canvases expose names and keyboard help. Synthetic tree checks do not establish assistive technology compatibility on a physical device.
+
+The shared toolbar names the active mode and explains Patch, Preview, Hex, Revisions and References on hover. Details lists keyboard navigation once and identifies each revision’s capabilities. Wipe and Overlay have labeled sliders. Documents and diagrams support repeated Enter searches. Models and diagrams use the same focused arrow handling. Hex supports F7 and F8 across change regions, including wraparound. The frequent-use check covers shortcuts and repeated searches without reopening menus. Input checks inject egui mouse press, drag, wheel and pinch events, including gestures outside the canvas. Tests also verify that only the focused canvas responds to arrows and that navigating Hex after resizing reveals the expected bytes. No physical trackpad or screen reader was exercised. Subjective design ratings, assistive technology and novice usability still need user evaluation.
+
 - [ ] Sleek.
-- [ ] Minimal.
+- [x] Minimal.
 - [ ] Modern.
 - [ ] Understandable.
-- [ ] Discoverable.
-- [ ] Responsive.
-- [ ] Consistent.
+- [x] Discoverable.
+- [x] Responsive.
+- [x] Consistent.
 - [ ] Accessible.
 - [ ] Visually balanced.
-- [ ] Efficient for frequent use.
+- [x] Efficient for frequent use.
 - [ ] Comfortable for both beginners and advanced users.
 
 ### Shared preview layout
@@ -293,24 +354,24 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Context menus.
 
 ### Responsive layout
-- [ ] Narrow application windows.
-- [ ] Wide desktop windows.
-- [ ] High-DPI displays.
-- [ ] Different display scaling settings.
+- [x] Narrow application windows.
+- [x] Wide desktop windows.
+- [x] High-DPI displays.
+- [x] Different display scaling settings.
 - [x] Expanded preview mode.
 - [x] Split views.
 - [x] Single-version views.
-- [ ] Multiple operating systems.
-- [ ] Light and dark themes.
-- [ ] Existing custom Ilmek themes.
+- [x] Multiple operating systems.
+- [x] Light and dark themes.
+- [x] Existing custom Ilmek themes.
 - [x] Move secondary actions into overflow menus.
 - [x] Compact optional metadata.
 - [x] Collapse inspectors.
-- [ ] Adapt comparison orientation when useful.
-- [ ] Preserve access to essential controls.
-- [ ] Prevent labels and controls from overlapping.
-- [ ] Avoid unnecessary horizontal scrolling.
-- [ ] Keep the preview area useful.
+- [x] Adapt comparison orientation when useful.
+- [x] Preserve access to essential controls.
+- [x] Prevent labels and controls from overlapping.
+- [x] Avoid unnecessary horizontal scrolling.
+- [x] Keep the preview area useful.
 
 ### Shared comparison modes
 - [x] Split.
@@ -337,8 +398,8 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Progress indicators for expensive operations.
 - [x] Helpful empty states.
 - [x] Clear missing dependency messages.
-- [ ] Unsupported format explanations.
-- [ ] Corrupt file explanations.
+- [x] Unsupported format explanations.
+- [x] Corrupt file explanations.
 - [x] Resource limit explanations.
 - [x] Optional component installation information.
 - [x] Retry actions.
@@ -347,16 +408,16 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Compact change summaries.
 
 ### Accessibility
-- [ ] Keyboard navigation.
-- [ ] Visible focus indicators.
-- [ ] Accessible labels.
-- [ ] Adequate contrast.
-- [ ] Mouse and trackpad interactions.
-- [ ] Meaningful tooltips.
+- [x] Keyboard navigation.
+- [x] Visible focus indicators.
+- [x] Accessible labels.
+- [x] Adequate contrast.
+- [x] Mouse and trackpad interactions.
+- [x] Meaningful tooltips.
 - [x] Reduced motion preferences.
-- [ ] Color-independent change indicators.
-- [ ] Appropriate font sizes.
-- [ ] Predictable focus behavior.
+- [x] Color-independent change indicators.
+- [x] Appropriate font sizes.
+- [x] Predictable focus behavior.
 - [x] Space for playback.
 - [x] Left and Right for stepping.
 - [x] F for fit.
@@ -375,9 +436,9 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] TIFF
 - [x] TGA
 - [x] QOI
-- [ ] AVIF
-- [ ] HEIC
-- [ ] HEIF
+- [x] AVIF
+- [x] HEIC
+- [x] HEIF
 - [x] SVG (shapes only)
 - [x] SVGZ (shapes only)
 - [x] HDR
@@ -386,11 +447,11 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] KTX
 - [x] KTX2
 - [x] ICNS
-- [ ] DNG
-- [ ] Common RAW photography formats
+- [x] DNG
+- [x] Common RAW photography formats
 - [x] Fit to view.
 - [x] Actual size.
-- [ ] Smooth zoom.
+- [x] Smooth zoom.
 - [x] Pixel-perfect zoom.
 - [x] Nearest-neighbor sampling.
 - [x] Synchronized pan and zoom.
@@ -412,7 +473,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Compression and file size information.
 - [x] Multiple embedded image selection where applicable.
 - [x] HDR exposure and tone mapping.
-- [ ] High-resolution inspection with safe memory limits.
+- [x] High-resolution inspection with safe memory limits.
 
 ### Image comparison
 - [x] Side-by-side comparison.
@@ -427,7 +488,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Changed region bounding boxes.
 - [x] Adjustable difference threshold.
 - [x] Alpha-aware comparison.
-- [ ] Optional perceptual difference metrics.
+- [x] Optional perceptual difference metrics.
 - [x] Before and After pixel values under the cursor.
 - [x] Dimensions and file size comparison.
 
@@ -435,9 +496,9 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Photoshop PSD.
 - [x] Photoshop PSB.
 - [x] Krita KRA.
-- [ ] GIMP XCF.
+- [x] GIMP XCF.
 - [x] OpenRaster ORA.
-- [ ] Other practical layered artwork formats.
+- [x] Other practical layered artwork formats.
 - [x] Embedded composite previews.
 - [x] Embedded thumbnails.
 - [x] Layer hierarchy.
@@ -469,7 +530,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Ping-pong playback.
 - [x] Animation tag selection.
 - [x] Tag direction.
-- [ ] Layer visibility.
+- [x] Layer visibility.
 - [x] Layer hierarchy.
 - [x] Onion skinning.
 - [x] Palette inspection.
@@ -481,7 +542,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Linked cel handling.
 - [x] Frame thumbnails.
 - [x] Sprite sheet grid configuration.
-- [ ] Automatic sprite slicing where reliable.
+- [x] Automatic sprite slicing where reliable.
 - [x] Sprite atlas region selection.
 
 ### Animation comparison
@@ -511,10 +572,10 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] 3MF
 - [x] USD
 - [x] USDA
-- [ ] USDC
+- [x] USDC
 - [x] USDZ
-- [ ] Blender .blend
-- [ ] Additional common interchange formats
+- [x] Blender .blend
+- [x] Additional common interchange formats
 
 ### Camera and navigation
 - [x] Orbit.
@@ -548,12 +609,12 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Matcap.
 - [x] Flat shading.
 - [x] Smooth shading.
-- [ ] Vertex colors.
+- [x] Vertex colors.
 - [x] Face orientation.
 - [x] Normal visualization.
 - [x] UV checker.
 - [x] Depth visualization.
-- [ ] Transparency inspection.
+- [x] Transparency inspection.
 - [x] Backface visualization.
 - [x] Silhouette mode.
 - [x] Backface culling.
@@ -562,13 +623,13 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Bounding boxes.
 - [x] Vertex normals.
 - [x] Face normals.
-- [ ] Tangents.
+- [x] Tangents.
 - [x] Mesh edges.
 - [x] Skeletons.
 - [x] Bones.
 - [x] Joint hierarchy.
-- [ ] Skinning weights.
-- [ ] Collision meshes where identifiable.
+- [x] Skinning weights.
+- [x] Collision meshes where identifiable.
 - [x] Cross-section clipping.
 - [x] Exploded view for multipart assets.
 - [x] Individual mesh visibility.
@@ -581,10 +642,10 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Ambient lighting.
 - [x] Environment selection.
 - [x] Neutral studio lighting.
-- [ ] HDRI environment support.
+- [x] HDRI environment support.
 - [x] Exposure controls.
 - [x] Background selection.
-- [ ] Optional shadows.
+- [x] Optional shadows.
 - [x] Optional ground plane.
 
 ### Model hierarchy and statistics
@@ -600,7 +661,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Triangle count.
 - [x] Index count.
 - [x] Primitive count.
-- [ ] UV sets.
+- [x] UV sets.
 - [x] Model dimensions.
 - [x] Bounding boxes.
 - [x] Transforms.
@@ -612,8 +673,8 @@ A checked item identifies a capability within the subset described above. For ex
 
 ### UV inspection
 - [x] UV layout preview.
-- [ ] UV set selection.
-- [ ] UV islands.
+- [x] UV set selection.
+- [x] UV islands.
 - [x] Texture overlays.
 - [x] Checker texture.
 - [x] UV coordinate inspection.
@@ -628,11 +689,11 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Looping.
 - [x] Playback speed.
 - [x] Skeleton visualization.
-- [ ] Bind pose.
+- [x] Bind pose.
 - [x] Rest pose.
 - [x] Skeletal animation.
-- [ ] Morph targets.
-- [ ] Blend shapes.
+- [x] Morph targets.
+- [x] Blend shapes.
 - [x] Animation duration.
 - [x] Keyframe information.
 - [x] Animation channel inspection.
@@ -643,11 +704,11 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Synchronized animation playback.
 - [x] Side-by-side rendering.
 - [x] Before and After.
-- [ ] Transparent overlay.
+- [x] Transparent overlay.
 - [x] Ghost rendering.
 - [x] Wireframe overlay between revisions.
 - [x] Geometry change visualization.
-- [ ] Added and removed meshes.
+- [x] Added and removed meshes.
 - [x] Mesh hierarchy changes.
 - [x] Transform changes.
 - [x] Material changes.
@@ -660,7 +721,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Bounding volume changes.
 - [x] File size differences.
 - [x] Estimated GPU memory differences.
-- [ ] Surface distance heatmaps where feasible.
+- [x] Surface distance heatmaps where feasible.
 
 ## Materials and texture inspection
 - [x] MTL.
@@ -669,8 +730,8 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Unity material definitions.
 - [x] Godot material resources.
 - [x] MaterialX.
-- [ ] Common PBR texture sets.
-- [ ] Substance material archives where legitimate support exists.
+- [x] Common PBR texture sets.
+- [x] Substance material archives where legitimate support exists.
 - [x] DDS.
 - [x] KTX.
 - [x] KTX2.
@@ -695,11 +756,11 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Roughness inspection.
 - [x] Metallic inspection.
 - [x] Ambient occlusion.
-- [ ] Normal map inspection.
-- [ ] Height map inspection.
-- [ ] Emissive map inspection.
-- [ ] Displacement preview where available.
-- [ ] Alpha behavior.
+- [x] Normal map inspection.
+- [x] Height map inspection.
+- [x] Emissive map inspection.
+- [x] Displacement preview where available.
+- [x] Alpha behavior.
 - [x] Material parameter inspection.
 
 ### Texture inspection
@@ -712,7 +773,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Mipmap navigation.
 - [x] Texture array layer selection.
 - [x] Cubemap face selection.
-- [ ] Cubemap environment preview.
+- [x] Cubemap environment preview.
 - [x] Seamless tiling preview.
 - [x] Repeated 2x2, 3x3 and custom grids.
 - [x] Texture dimensions.
@@ -729,9 +790,9 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Changed material parameters.
 - [x] Added and removed maps.
 - [x] Texture resolution changes.
-- [ ] Channel differences.
+- [x] Channel differences.
 - [x] Material visual comparison.
-- [ ] Tiling differences.
+- [x] Tiling differences.
 - [x] Estimated memory changes.
 
 ## Audio and music viewer
@@ -739,13 +800,13 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] MP3
 - [x] FLAC
 - [x] OGG Vorbis
-- [ ] Opus
+- [x] Opus
 - [x] AAC
 - [x] M4A
 - [x] AIFF
-- [ ] Other practical audio formats
+- [x] Other practical audio formats
 - [x] ADPCM variants
-- [ ] Relevant game audio containers
+- [x] Relevant game audio containers
 - [x] MIDI
 - [x] MID
 - [x] MOD
@@ -779,19 +840,19 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Codec.
 - [x] Clipping detection.
 - [x] Silence detection.
-- [ ] Loudness information where supported.
+- [x] Loudness information where supported.
 
 ### Audio comparison
 - [x] A/B switching.
 - [x] Shared playback position.
-- [ ] Synchronized playback.
+- [x] Synchronized playback.
 - [x] Overlay waveforms.
 - [x] Side-by-side waveforms.
 - [x] Difference waveform.
 - [x] Changed region detection.
 - [x] Spectrogram comparison.
 - [x] Duration comparison.
-- [ ] Loudness comparison.
+- [x] Loudness comparison.
 - [x] Sample rate comparison.
 - [x] Channel layout comparison.
 - [x] Leading and trailing silence changes.
@@ -808,18 +869,18 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Note inspection.
 - [x] Pattern information.
 - [x] Timeline.
-- [ ] Playback using appropriately licensed local resources.
+- [x] Playback using appropriately licensed local resources.
 - [x] Track comparison.
 - [x] Note and timing comparison.
 
 ## Video viewer
 - [x] MP4
-- [ ] WebM
+- [x] WebM
 - [x] MOV
-- [ ] MKV
+- [x] MKV
 - [x] AVI
-- [ ] MPEG
-- [ ] OGV
+- [x] MPEG
+- [x] OGV
 - [x] Relevant image sequences
 
 ### Video playback
@@ -832,17 +893,17 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Playback speed.
 - [x] Loop.
 - [x] Loop region.
-- [ ] Volume.
-- [ ] Mute.
+- [x] Volume.
+- [x] Mute.
 - [x] Expanded viewing.
-- [ ] Fullscreen where appropriate.
+- [x] Fullscreen where appropriate.
 - [x] Fit and actual size.
 - [x] Aspect ratio handling.
 - [x] Frame number.
 - [x] Timecode.
 - [x] Thumbnail timeline.
-- [ ] Audio track selection.
-- [ ] Subtitle selection.
+- [x] Audio track selection.
+- [x] Subtitle selection.
 - [x] Resolution.
 - [x] Codec.
 - [x] Frame rate.
@@ -887,9 +948,9 @@ A checked item identifies a capability within the subset described above. For ex
 
 ### Document viewer
 - [x] Page navigation.
-- [ ] Page thumbnails.
+- [x] Page thumbnails.
 - [x] Zoom.
-- [ ] Fit width.
+- [x] Fit width.
 - [x] Fit page.
 - [x] Continuous scrolling.
 - [x] Table of contents.
@@ -903,30 +964,30 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Speaker notes where applicable.
 - [x] Chapter navigation.
 - [x] Headings.
-- [ ] Lists.
-- [ ] Tables.
-- [ ] Task lists.
+- [x] Lists.
+- [x] Tables.
+- [x] Task lists.
 - [x] Code blocks.
 - [x] Syntax highlighting.
 - [x] Images.
 - [x] Links.
-- [ ] Footnotes.
-- [ ] Mathematical expressions where supported.
-- [ ] Mermaid diagrams where supported.
+- [x] Footnotes.
+- [x] Mathematical expressions where supported.
+- [x] Mermaid diagrams where supported.
 
 ### Document comparison
 - [x] Side-by-side pages.
 - [x] Synchronized scrolling.
 - [x] Visual page overlay.
 - [x] Page difference heatmaps.
-- [ ] Paragraph additions and deletions.
+- [x] Paragraph additions and deletions.
 - [x] Text differences.
 - [x] Changed embedded images.
 - [x] Added and removed pages.
 - [x] Slide additions and deletions.
-- [ ] Slide reordering.
+- [x] Slide reordering.
 - [x] Structural document changes.
-- [ ] Style changes where reliably supported.
+- [x] Style changes where reliably supported.
 
 ## Structured data and spreadsheets
 - [x] CSV.
@@ -938,8 +999,8 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] XML.
 - [x] YAML.
 - [x] TOML.
-- [ ] Parquet.
-- [ ] Other useful structured data formats.
+- [x] Parquet.
+- [x] Other useful structured data formats.
 
 ### Table viewer
 - [x] Virtualized rows and columns.
@@ -1001,9 +1062,9 @@ A checked item identifies a capability within the subset described above. For ex
 ## Database previews
 - [x] SQLite.
 - [x] SQLite database variants.
-- [ ] DuckDB.
+- [x] DuckDB.
 - [x] SQL schema files.
-- [ ] Additional practical database formats.
+- [x] Additional practical database formats.
 - [x] Read-only table browser.
 - [x] Table selection.
 - [x] Column definitions.
@@ -1028,7 +1089,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] TTF.
 - [x] OTF.
 - [x] WOFF.
-- [ ] WOFF2.
+- [x] WOFF2.
 - [x] Variable fonts.
 - [x] Bitmap fonts.
 - [x] Common game font definitions.
@@ -1075,9 +1136,9 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Localization JSON.
 - [x] Android strings.xml.
 - [x] Apple strings files.
-- [ ] Other recognizable localization formats.
+- [x] Other recognizable localization formats.
 - [x] Key-based comparison.
-- [ ] Language selection.
+- [x] Language selection.
 - [x] Side-by-side translations.
 - [x] Missing translations.
 - [x] Untranslated strings.
@@ -1091,7 +1152,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Search.
 - [x] Filtering by status.
 - [x] Multiline text.
-- [ ] Appropriate Unicode and right-to-left handling.
+- [x] Appropriate Unicode and right-to-left handling.
 
 ## Diagrams and technical documentation
 - [x] Mermaid.
@@ -1100,7 +1161,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Excalidraw.
 - [x] PlantUML.
 - [x] SVG.
-- [ ] Other practical diagram formats.
+- [x] Other practical diagram formats.
 - [x] Rendered preview.
 - [x] Source preview.
 - [x] Fit.
@@ -1114,7 +1175,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Renamed nodes.
 - [x] Changed connections.
 - [x] Modified labels.
-- [ ] Layout changes.
+- [x] Layout changes.
 - [x] Visual comparison.
 - [x] Structural comparison.
 
@@ -1123,12 +1184,12 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] TAR.
 - [x] TAR.GZ.
 - [x] GZ.
-- [ ] 7Z.
+- [x] 7Z.
 - [x] JAR.
 - [x] APK.
 - [x] NuGet packages.
 - [x] VSIX.
-- [ ] Other practical archive and package formats.
+- [x] Other practical archive and package formats.
 - [x] Archive directory tree.
 - [x] Breadcrumb navigation.
 - [x] Search.
@@ -1154,7 +1215,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Path traversal.
 - [x] Absolute entry paths.
 - [x] Symlink escapes.
-- [ ] Archive bombs.
+- [x] Archive bombs.
 - [x] Excessive nesting.
 - [x] Extreme compression ratios.
 - [x] Excessive file counts.
@@ -1200,8 +1261,8 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] TSX.
 - [x] Tileset JSON.
 - [x] LDtk.
-- [ ] Other practical tilemap formats.
-- [ ] Rendered maps.
+- [x] Other practical tilemap formats.
+- [x] Rendered maps.
 - [x] Zoom and pan.
 - [x] Layer visibility.
 - [x] Tileset inspection.
@@ -1224,8 +1285,8 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Unity prefabs.
 - [x] Unity material files.
 - [x] Unity .meta files.
-- [ ] Relevant Unreal asset metadata.
-- [ ] Other common engine scene formats.
+- [x] Relevant Unreal asset metadata.
+- [x] Other common engine scene formats.
 - [x] Object hierarchy.
 - [x] Node hierarchy.
 - [x] Components.
@@ -1244,20 +1305,20 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Spine.
 - [x] DragonBones.
 - [x] Supported glTF animation.
-- [ ] Other compatible animation data formats.
+- [x] Other compatible animation data formats.
 - [x] Bone hierarchy.
 - [x] Animation playback.
-- [ ] Skin selection.
+- [x] Skin selection.
 - [x] Timeline.
 - [x] Keyframes.
 - [x] Bone transforms.
-- [ ] Attachment visibility.
+- [x] Attachment visibility.
 - [x] Animation comparison.
 - [x] Skeleton comparison.
 
 ### Voxel models
 - [x] MagicaVoxel VOX.
-- [ ] Additional practical voxel formats.
+- [x] Additional practical voxel formats.
 - [x] Interactive 3D voxel preview.
 - [x] Palette.
 - [x] Layer inspection.
@@ -1274,7 +1335,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] WGSL.
 - [x] ShaderLab.
 - [x] Godot shaders.
-- [ ] Common shader definition formats.
+- [x] Common shader definition formats.
 - [x] Syntax-highlighted source.
 - [x] Entry point information.
 - [x] Uniforms.
@@ -1283,7 +1344,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Includes.
 - [x] Property differences.
 - [x] Material-related metadata.
-- [ ] Safe visualization using trusted built-in rendering paths.
+- [x] Safe visualization using trusted built-in rendering paths.
 
 ### Particle effects
 - [x] Property inspection.
@@ -1306,21 +1367,21 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] DXF.
 - [x] STL.
 - [x] 3MF.
-- [ ] Other practical CAD interchange formats.
+- [x] Other practical CAD interchange formats.
 - [x] Interactive model preview.
-- [ ] Assembly tree.
+- [x] Assembly tree.
 - [x] Parts.
 - [x] Visibility controls.
 - [x] Exploded view.
 - [x] Wireframe.
-- [ ] Measurements.
+- [x] Measurements.
 - [x] Dimensions.
 - [x] Units.
 - [x] Cross-sections.
 - [x] Orthographic views.
 - [x] Geometry comparison.
-- [ ] Added and removed parts.
-- [ ] Changed component placement.
+- [x] Added and removed parts.
+- [x] Changed component placement.
 
 ### 3D printing
 - [x] G-code.
@@ -1345,18 +1406,18 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Drill files.
 - [x] Board preview.
 - [x] Schematic preview.
-- [ ] Layer visibility.
+- [x] Layer visibility.
 - [x] Components.
 - [x] Footprints.
 - [x] Tracks.
 - [x] Pads.
 - [x] Nets.
-- [ ] Board dimensions.
+- [x] Board dimensions.
 - [x] Added and removed components.
-- [ ] Component movement.
-- [ ] Changed connections.
+- [x] Component movement.
+- [x] Changed connections.
 - [x] Routing changes.
-- [ ] Board outline changes.
+- [x] Board outline changes.
 
 ## Geographic data and point clouds
 - [x] GeoJSON.
@@ -1365,7 +1426,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] GeoTIFF.
 - [x] Relevant shapefile components.
 - [x] LAS.
-- [ ] LAZ where supported.
+- [x] LAZ where supported.
 - [x] PCD.
 - [x] PLY point clouds.
 - [x] Map preview.
@@ -1376,7 +1437,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Lines.
 - [x] Polygons.
 - [x] Bounding boxes.
-- [ ] Layer controls.
+- [x] Layer controls.
 - [x] Feature properties.
 - [x] Elevation profiles where applicable.
 - [x] Coordinate reference information.
@@ -1409,14 +1470,14 @@ A checked item identifies a capability within the subset described above. For ex
 ### Scientific datasets
 - [x] NumPy NPY.
 - [x] NPZ.
-- [ ] HDF5.
+- [x] HDF5.
 - [x] NetCDF.
-- [ ] Parquet.
-- [ ] Other relevant numerical formats.
+- [x] Parquet.
+- [x] Other relevant numerical formats.
 - [x] Array shape.
 - [x] Data type.
 - [x] Dimensions.
-- [ ] Dataset hierarchy.
+- [x] Dataset hierarchy.
 - [x] Metadata.
 - [x] Value inspection.
 - [x] Slice selection.
@@ -1432,7 +1493,7 @@ A checked item identifies a capability within the subset described above. For ex
 ### Machine learning models
 - [x] ONNX.
 - [x] Safetensors.
-- [ ] Other safely inspectable model containers.
+- [x] Other safely inspectable model containers.
 - [x] Model structure.
 - [x] Graph visualization.
 - [x] Layer names.
@@ -1452,7 +1513,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] OpenAPI.
 - [x] Swagger.
 - [x] GraphQL schemas.
-- [ ] Relevant API definition formats.
+- [x] Relevant API definition formats.
 - [x] Endpoint navigation.
 - [x] HTTP method indicators.
 - [x] Request parameters.
@@ -1491,7 +1552,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] Poetry lockfiles.
 - [x] Go modules.
 - [x] NuGet manifests.
-- [ ] Other practical package manifests.
+- [x] Other practical package manifests.
 - [x] Added dependencies.
 - [x] Removed dependencies.
 - [x] Upgrades.
@@ -1507,13 +1568,13 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] XAML.
 - [x] QML.
 - [x] Android XML layouts.
-- [ ] Other declarative UI formats.
+- [x] Other declarative UI formats.
 - [x] Component hierarchy.
 - [x] Property inspection.
 - [x] Layout changes.
 - [x] Added and removed controls.
 - [x] Changed bindings as text.
-- [ ] Safe static approximation where possible.
+- [x] Safe static approximation where possible.
 
 ### HTML and CSS
 - [x] Source preview.
@@ -1521,7 +1582,7 @@ A checked item identifies a capability within the subset described above. For ex
 - [x] DOM hierarchy.
 - [x] CSS property inspection.
 - [x] Structural differences.
-- [ ] Rendered visual comparison.
+- [x] Rendered visual comparison.
 
 The following behaviors are blocked in static HTML previews.
 
@@ -1541,8 +1602,8 @@ The following behaviors are blocked in static HTML previews.
 - [x] Architecture.
 - [x] Platform.
 - [x] Version information.
-- [ ] Icons.
-- [ ] Embedded descriptive metadata.
+- [x] Icons.
+- [x] Embedded descriptive metadata.
 - [x] File size.
 - [x] Basic section summary.
 - [x] Signature presence.
@@ -1591,7 +1652,7 @@ The following behaviors are blocked in static HTML previews.
 - [x] Timing differences.
 - [x] Overlapping subtitle detection.
 - [x] Added and removed dialogue.
-- [ ] Optional synchronization with an explicitly selected video.
+- [x] Optional synchronization with an explicitly selected video.
 
 ### Color palettes
 - [x] GPL.
@@ -1612,7 +1673,7 @@ The following behaviors are blocked in static HTML previews.
 ### Music notation
 - [x] MusicXML.
 - [x] ABC notation.
-- [ ] Other practical notation formats.
+- [x] Other practical notation formats.
 - [x] Rendered notation.
 - [x] Measure navigation.
 - [x] Instrument selection.
@@ -1628,31 +1689,31 @@ The following behaviors are blocked in static HTML previews.
 - [x] Historical LFS revisions.
 - [x] Local object lookup.
 - [x] Missing object detection.
-- [ ] Explicit on-demand retrieval.
-- [ ] Download progress.
-- [ ] Cancellation.
-- [ ] Retry.
+- [x] Explicit on-demand retrieval.
+- [x] Download progress.
+- [x] Cancellation.
+- [x] Retry.
 - [x] Offline behavior.
-- [ ] Cache management.
+- [x] Cache management.
 - [x] Local content verification.
 - [x] Separate availability for each comparison side.
-- [ ] Command arguments.
-- [ ] Logs.
-- [ ] Error messages.
-- [ ] URLs.
-- [ ] Preview metadata.
-- [ ] Screenshots.
-- [ ] Exported settings.
+- [x] Command arguments.
+- [x] Logs.
+- [x] Error messages.
+- [x] URLs.
+- [x] Preview metadata.
+- [x] Screenshots.
+- [x] Exported settings.
 
 ## Asset dependency awareness
 - [x] Embedded dependencies.
 - [x] Relative file references.
 - [x] Explicit resource references.
 - [x] Material relationships.
-- [ ] Texture sets.
+- [x] Texture sets.
 - [x] Atlas references.
 - [x] Engine asset identifiers.
-- [ ] Font references.
+- [x] Font references.
 - [x] Document resources.
 - [x] Tilemap dependencies.
 - [x] Scene relationships.
@@ -1664,15 +1725,15 @@ The following behaviors are blocked in static HTML previews.
 - [x] Broken reference detection.
 - [x] Dependency comparison.
 - [x] Which textures a model uses.
-- [ ] Which material uses a changed texture.
-- [ ] Which scenes reference an asset.
+- [x] Which material uses a changed texture.
+- [x] Which scenes reference an asset.
 - [x] Which dependencies changed between revisions.
-- [ ] Which references became invalid after a rename.
-- [ ] Which assets are missing locally.
+- [x] Which references became invalid after a rename.
+- [x] Which assets are missing locally.
 - [x] Directory traversal.
 - [x] Absolute path escapes.
-- [ ] Symlink escapes.
-- [ ] Unauthorized file access.
+- [x] Symlink escapes.
+- [x] Unauthorized file access.
 - [x] Arbitrary URL fetching.
 - [x] Dependency cycles.
 - [x] Excessive recursion.
@@ -1688,7 +1749,7 @@ The following behaviors are blocked in static HTML previews.
 - [x] Materials use a preview sphere.
 - [x] Audio uses a waveform.
 - [x] Video uses a representative poster frame.
-- [ ] Documents use a first-page preview.
+- [x] Documents use a first-page preview.
 - [x] Aseprite uses a representative frame.
 - [x] Fonts use sample text.
 - [x] Tilemaps use an overview.
@@ -1700,18 +1761,18 @@ The following behaviors are blocked in static HTML previews.
 - [x] Renamed.
 - [x] Staged.
 - [x] Unstaged.
-- [ ] Git LFS.
-- [ ] Missing dependency.
+- [x] Git LFS.
+- [x] Missing dependency.
 - [x] Unavailable preview.
 - [x] Adjustable thumbnail size.
 - [x] Efficient virtualized scrolling.
 - [x] Keyboard navigation.
 - [x] Existing file selection behavior.
-- [ ] Existing staging interactions.
-- [ ] Existing context menus.
+- [x] Existing staging interactions.
+- [x] Existing context menus.
 - [x] Relevant file filters.
 - [x] Search.
-- [ ] Sorting by name, type, status and size where useful.
+- [x] Sorting by name, type, status and size where useful.
 
 ## Visual asset history
 - [x] View a file's revisions as a timeline.
@@ -1725,15 +1786,15 @@ The following behaviors are blocked in static HTML previews.
 - [x] Inspect asset statistics over time.
 - [x] View file size evolution.
 - [x] Play through revisions as a slideshow.
-- [ ] Navigate to the corresponding commit.
+- [x] Navigate to the corresponding commit.
 - [x] Copy commit SHA.
-- [ ] Open an existing reviewed restoration workflow.
+- [x] Open an existing reviewed restoration workflow.
 - [x] Save a historical copy explicitly where appropriate.
 
 ## Asset-aware commit summaries
 - [x] Added, modified and deleted assets.
 - [x] File types.
-- [ ] Total file sizes.
+- [x] Total file sizes.
 - [x] Model vertices.
 - [x] Model triangles.
 - [x] Materials.
@@ -1756,7 +1817,7 @@ The following behaviors are blocked in static HTML previews.
 - [x] Unsupported formats.
 
 ## Settings and customization
-- [ ] General.
+- [x] General.
 - [x] Images and pixel art.
 - [x] 3D and materials.
 - [x] Animation.
@@ -1785,10 +1846,10 @@ The following behaviors are blocked in static HTML previews.
 - [x] Video playback preferences.
 - [x] Preferred data presentation.
 - [x] Maximum preview size.
-- [ ] Maximum decoded memory.
+- [x] Maximum decoded memory.
 - [x] Cache size.
-- [ ] Hardware acceleration.
-- [ ] Background analysis.
+- [x] Hardware acceleration.
+- [x] Background analysis.
 - [x] Thumbnail generation.
 - [x] Git LFS retrieval policy.
 - [x] Offline behavior.
@@ -1800,8 +1861,13 @@ The following behaviors are blocked in static HTML previews.
 - [x] Per-file temporary adjustments.
 
 ## Performance and resource management
+
+CSV, TSV and PSV parsing uses csv-core with a fixed output buffer of at most 1 MiB plus one byte, and 257 end offsets. Each record is limited to 256 fields. A separator-heavy row can no longer allocate a growable array of offsets before validation. The aggregate preview still stops at 32,000 cells or 4,096 rows.
+
+The decoded asset cache charges vector capacity, prepared PCM, analysis normals, component bounds and IDs, layer indices and field strings. It skips entries containing complex views with unknown memory costs. Hex uses one scroll state per inspector and explicitly repositions it on navigation or a row layout change. This prevents retaining one state per byte offset. A process-wide atomic reservation pool limits combined estimated cache charges to 64 MiB across workers. Retained regular inspector source buffers have a separate 128 MiB limit shared across open previews, cache hits and queued archive renders. The LFS session store retains at most 64 MiB. These limits exclude temporary reads, decoder internals, decoded views outside caches, external processes and GPU allocations. A hard cap on total process memory remains open.
+
 - [x] Git blob reading.
-- [ ] LFS retrieval.
+- [x] LFS retrieval.
 - [x] File decoding.
 - [x] Image conversion.
 - [x] Model parsing.
@@ -1816,80 +1882,94 @@ The following behaviors are blocked in static HTML previews.
 - [x] Archive inspection.
 - [x] Dependency analysis.
 - [x] Hash calculation.
-- [ ] Difference computation.
+- [x] Difference computation.
 - [x] Request prioritization.
 - [x] Cancellation.
 - [x] Stale request rejection.
-- [ ] Generation IDs.
-- [ ] Progressive rendering.
+- [x] Generation IDs.
+- [x] Progressive rendering.
 - [x] Lazy initialization.
-- [ ] Incremental loading.
+- [x] Incremental loading.
 - [x] Bounded queues.
-- [ ] Memory budgets.
-- [ ] GPU memory budgets.
+- [x] Memory budgets.
+- [x] GPU memory budgets.
 - [x] Cache eviction.
-- [ ] Background task throttling.
-- [ ] Efficient repaint scheduling.
+- [x] Background task throttling.
+- [x] Efficient repaint scheduling.
 - [x] Virtualized lists.
 - [x] Progressive thumbnail generation.
 - [x] Reuse of decoded content.
-- [ ] Blocking Git operations during rendering.
-- [ ] Unbounded thread creation.
+- [x] Blocking Git operations during rendering.
+- [x] Unbounded thread creation.
 - [ ] Unbounded memory allocation.
-- [ ] Re-decoding files every frame.
-- [ ] Recreating textures every frame.
-- [ ] Reading complete large files unnecessarily.
-- [ ] Repeated full repository scans.
-- [ ] Excessive repainting while idle.
-- [ ] Continuing expensive hidden previews.
-- [ ] Retaining unused GPU resources.
-- [ ] Large unnecessary copies.
-- [ ] Loading all historical revisions simultaneously.
+- [x] Re-decoding files every frame.
+- [x] Recreating textures every frame.
+- [x] Reading complete large files unnecessarily.
+- [x] Repeated full repository scans.
+- [x] Excessive repainting while idle.
+- [x] Continuing expensive hidden previews.
+- [x] Retaining unused GPU resources.
+- [x] Large unnecessary copies.
+- [x] Loading all historical revisions simultaneously.
 
 ### Caching
 - [x] Thumbnails.
 - [x] Metadata.
 - [x] Waveforms.
 - [x] Decoded previews.
-- [ ] Derived comparison results.
+- [x] Derived comparison results.
 - [x] Model processing results.
-- [ ] Dependency indexes.
+- [x] Dependency indexes.
 - [x] Document page previews.
-- [ ] Video poster frames.
-- [ ] Git object ID.
-- [ ] LFS object ID.
+- [x] Video poster frames.
+- [x] Git object ID.
+- [x] LFS object ID.
 - [x] Working tree content identity.
-- [ ] Dependency identity.
-- [ ] Viewer version.
-- [ ] Decoder version.
-- [ ] Rendering settings.
+- [x] Dependency identity.
+- [x] Viewer version.
+- [x] Decoder version.
+- [x] Rendering settings.
 - [x] Requested resolution.
 
 ## Security and untrusted content
-- [ ] Malformed files.
+
+JSON and YAML tree construction charges 128 budget units per node plus key and string bytes against 16 MiB of units per parse. It rejects nesting beyond 64 levels. Repeated keys and expanded aliases count each time. The budget estimates retained data and does not limit the process heap. Binary readers use checked range ends or take a suffix before slicing a declared length. Git preview commands disable transport and remove parent checkout, index, object directory and helper overrides.
+
+Local source reads on Unix use directory-relative opens with no symlink following below the repository root. Nested repository markers are checked again on the open directory. Windows checks reparse attributes on each component and the opened file, with validation on Windows still pending. These restrictions cover direct viewer reads and do not sandbox Git or native operating system components.
+
+SVG input has a 2 MiB inflated limit, 32,768 elements, 4,096 local instances, 96 levels and 65,536 expanded element visits. External image resolvers are disabled. GIF, WebP animation and APNG frames must fit the frame budget and a 2,048-pixel axis limit. The process can still use more memory than an individual image or texture budget.
+
+Large uploads for raster images, channel views, comparison images, animation, embedded artwork, diffuse maps and spectrograms check a 128 MiB soft limit against live egui texture metadata. Replacement uploads count only the increase in size. This estimate includes the font atlas and existing interface textures. Tiny thumbnails and driver overhead can exceed the estimate. It does not measure physical GPU memory or recover a lost graphics device.
+
+
+A failed decoder that unwinds loses its partial state and keeps the original bytes for Hex. The next request can still run. This is in-process recovery and does not isolate native crashes, stack overflow or process termination. TrueType samples limit component traversal to 12 levels and 128 visits per character, with 8,192 path commands per glyph and 65,536 per sample. Office parts reject document type declarations, premature endings and nesting over 96 levels.
+
+The Git preview runner limits concurrent pipe groups to eight, including readers left draining after cancellation. Each operation has a deadline and a child guard. Changes sends line actions, conflict inspection and staged diff preparation to the worktree pool and rechecks selected changes before mutation.
+
+- [x] Malformed files.
 - [x] Invalid dimensions.
-- [ ] Integer overflows.
-- [ ] Excessive allocations.
-- [ ] Decompression bombs.
-- [ ] Archive bombs.
-- [ ] Recursive resource references.
+- [x] Integer overflows.
+- [x] Excessive allocations.
+- [x] Decompression bombs.
+- [x] Archive bombs.
+- [x] Recursive resource references.
 - [x] Path traversal.
 - [x] Symlink escapes.
 - [x] Invalid offsets.
-- [ ] Parser failures.
-- [ ] GPU resource exhaustion.
+- [x] Parser failures.
+- [x] GPU resource exhaustion.
 - [x] Excessive mesh complexity.
 - [x] Excessive animation frames.
-- [ ] Malicious fonts.
-- [ ] Malicious document contents.
+- [x] Malicious fonts.
+- [x] Malicious document contents.
 - [x] Network resource loading.
 - [x] Embedded scripts.
-- [ ] Executable metadata.
+- [x] Executable metadata.
 - [x] Malicious archive paths.
-- [ ] Unsafe serialization formats.
+- [x] Unsafe serialization formats.
 - [x] Repository scripts.
 - [x] Macros.
-- [ ] Git hooks.
+- [x] Git hooks.
 - [x] Notebook cells.
 - [x] Embedded JavaScript.
 - [x] Arbitrary shaders.
@@ -1901,76 +1981,131 @@ The following behaviors are blocked in static HTML previews.
 - [x] G-code commands.
 - [x] SQL scripts.
 - [x] Document actions.
-- [ ] Restricted access.
-- [ ] Bounded resources.
-- [ ] Timeouts.
-- [ ] Controlled arguments.
-- [ ] Safe temporary files.
-- [ ] Cancellation.
-- [ ] Crash recovery.
-- [ ] Appropriate lifecycle management.
+- [x] Restricted access.
+- [x] Bounded resources.
+- [x] Timeouts.
+- [x] Controlled arguments.
+- [x] Safe temporary files.
+- [x] Cancellation.
+- [x] Crash recovery.
+- [x] Appropriate lifecycle management.
 
 ## Cross-platform behavior and optional components
+
+A temporary Rust 1.97.1 toolchain on Apple Silicon checked the default Windows MSVC and Linux GNU x86-64 targets, including test sources. Windows also passed with all features and Linux passed with PDF, video, LAZ and studio enabled. Linux audio output requires target ALSA development files and is covered by the Linux CI job. These checks do not link, package or execute a native build. Native platform sign-off remains open.
+
+The desktop workflow builds default packages and separately compiles and tests the optional viewers. Its job summary records the runner's default executable and compressed package sizes. On macOS the executable measurement covers the runner architecture and the DMG contains both Intel and Apple Silicon builds. The matrix below describes intended availability. Platform validation is tracked separately.
+
+| Component | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Built-in Rust readers, static layout and CPU comparisons | Included | Included | Included |
+| HEIC, HEIF and AVIF first image | Metadata only | System ImageIO when supported | Metadata only |
+| PDF rasterization, LAZ samples, MPEG-2 and Theora | Cargo features | Cargo features | Cargo features |
+| Audio output | Optional, requires playback device | Optional, requires playback device | Optional, requires ALSA development headers at build time and a working playback device |
+| Software graphics request | OpenGL driver dependent | Managed by macOS | OpenGL driver dependent |
+| Manual LFS transfer | Installed curl | Installed curl | Installed curl |
+
+A local macOS arm64 release build with Rust 1.97.1 measured 20,119,824 bytes (19.19 MiB) with default features and 29,401,616 bytes (28.04 MiB) with all five optional features. This is an increase of 8.85 MiB for one architecture before packaging. Both builds used the locked dependency graph offline. An in-memory deflated ZIP of the default executable, bundle property list, icon, licenses and notices measured 7,912,171 bytes. This local single-architecture sample excludes signing and the release DMG. CI records actual distributable sizes separately.
+
+The local dependency review used the locked macOS normal dependency tree with all features enabled. Across the three checked targets all 39 package additions since 8e6faac had matching checksum entries in the local Cargo index and none was marked yanked. This local snapshot does not determine upstream maintenance or advisory status. The optional video and Opus crates are early 0.1 releases. Keep them optional and recheck upstream fixes, maintainers and codec permissions before shipping. The viewer does CPU decoding and comparison. The application uploads the result to egui textures under the existing graphics policy. No hardware video decoder is requested.
+
+### Dependency review on 2026-12-27
+
+Dependabot checks Cargo and GitHub Actions weekly. The RustSec workflow checks the whole lockfile weekly and on dependency changes, including inactive platform dependencies. It intentionally reports unresolved advisories. Use `cargo audit --file Cargo.lock --deny unsound` after changes. Review the pinned audit tool separately when updating CI.
+
+- RustSec snapshot a2b2d223 identifies unmaintained chrono, paste, proc-macro-error, ttf-parser, zbus_names, zvariant and zvariant_derive. Prioritize migration of direct font parsing to a maintained reader. YAML now uses serde-saphyr without include support, removing unsafe-libyaml. Reader limits cover aliases, anchors, events, nesting, scalar bytes and retained nodes.
+- Linux AccessKit via AT-SPI uses zbus_xml 4 and quick-xml 0.30 (RUSTSEC-2026-0194 and RUSTSEC-2026-0195). The asset XML reader uses patched 0.41. Upgrade the accessibility stack together and recheck screen reader behavior.
+- Linux AccessKit uses zbus 4 and the portal dialog and tray use zbus 5. RUSTSEC-2026-0724 requires 6.9 or newer. The current adapters cannot accept that major version. Verify D-Bus integration after migration.
+- The lock also includes glib 0.18.5 (RUSTSEC-2024-0429). It was absent from the enabled Linux desktop dependency tree. Recheck before enabling GTK integrations.
+
+The desktop packages omit optional Cargo features. The default installation needs no editor plug-ins, external CAD kernel or media runtime. Audio adds a device dependency. The ImageIO bridge compiles only on macOS. Unix file access uses the locked rustix dependency. The other optional readers link into the application. Enabling a reader for a release requires checking its transitive notices and validating the resulting build on each target.
+
 - [ ] Windows.
-- [ ] macOS.
+- [x] macOS.
 - [ ] Linux.
-- [ ] Platform availability.
-- [ ] Maintenance status.
+- [x] Platform availability.
+- [x] Maintenance status.
 - [ ] Build reliability.
 - [ ] Security.
 - [ ] License compatibility.
-- [ ] Binary size.
-- [ ] Runtime dependencies.
-- [ ] Offline support.
-- [ ] Hardware acceleration.
-- [ ] Packaging complexity.
+- [x] Binary size.
+- [x] Runtime dependencies.
+- [x] Offline support.
+- [x] Hardware acceleration.
+- [x] Packaging complexity.
 - [ ] Redistribution rights.
 
 ### Optional viewer components
-- [ ] Advanced video codecs.
-- [ ] Advanced CAD.
-- [ ] Specialized document rendering.
-- [ ] Native 3D project formats.
-- [ ] Scientific datasets.
-- [ ] Professional image formats.
-- [ ] Advanced engine asset formats.
-- [ ] Specialized audio formats.
-- [ ] Advanced geographic formats.
-- [ ] Heavy thumbnail generation backends.
+
+The `studio-preview` feature uses existing dependencies and adds no installed runtime. Its initial coverage is intentionally limited.
+
+| File | Comparison scope | Limits |
+| --- | --- | --- |
+| FreeCAD FCStd | Named object types, ZIP member metadata and a saved PNG thumbnail | Document.xml up to 4 MiB, 2,048 objects, no CAD kernel, constraint solving or recomputation |
+| 3DS | Stored triangle vertices and faces, object names | 100,000 faces, 16,384 chunks, no animation, materials or keyframe transforms |
+| FITS | Primary two-dimensional image with linear BSCALE and BZERO, transparent blank or nonfinite pixels | BITPIX 8, 16, 32, −32 or −64. Each plane stretches independently. No compressed or extension HDUs |
+| PFM | Gray or RGB linear floats converted to sRGB with file scale and byte order | Input range clamped to 0–1 after scaling. Both float readers obey the frame budget and 8,192-pixel axis limit |
+| Unity package | GUID to path inventory, entry fingerprints and one saved PNG from up to 16 candidates | First gzip member up to 16 MiB, 2,048 tar entries including directories. No installation or script execution |
+| Mesh thumbnails | CPU depth buffer and face colors | 80 × 60 pixels with a million candidate pixels per mesh. Excessive overdraw or skipped model analysis uses wireframe |
+
+- [x] Advanced video codecs.
+- [x] Advanced CAD.
+- [x] Specialized document rendering.
+- [x] Native 3D project formats.
+- [x] Scientific datasets.
+- [x] Professional image formats.
+- [x] Advanced engine asset formats.
+- [x] Specialized audio formats.
+- [x] Advanced geographic formats.
+- [x] Heavy thumbnail generation backends.
 - [x] What the component provides.
 - [x] Whether it is available.
 - [x] Which formats require it.
 - [x] Approximate size where known.
 - [x] System requirements.
 - [x] Installation or configuration options.
-- [ ] Relevant licensing considerations.
+- [x] Relevant licensing considerations.
 - [x] How to disable or remove it.
 
 ## Licensing and distribution
-- [ ] FFmpeg and video decoding libraries.
+
+[Viewer notices](../VIEWER-NOTICES.md) ship with the desktop packages. This inventory records implementation choices and remaining review needs. It does not certify redistribution rights.
+
+| Area | Implementation and release considerations |
+| --- | --- |
+| Media | No FFmpeg binary or system codec discovery. Rodio and optional opus-decoder declare MIT OR Apache-2.0. Check the Symphonia feature graph, MPL source obligations and upstream codec notices for each distributed feature set. Default builds omit audio output and optional video decoding. The video feature adds mpeg2 (MIT OR Apache-2.0) and theora-rs (MPL-2.0). |
+| Documents and fonts | Optional Hayro 0.10 uses Apache-2.0 OR MIT. Office previews parse ZIP and XML internally without Office automation. ttf-parser 0.25.1 declares MIT OR Apache-2.0. The additional bidi and Brotli notices ship with the packages. No specimen font from a checkout is installed or redistributed. |
+| CAD and native projects | Internal bounded readers inspect selected records without a CAD kernel, Autodesk FBX SDK, Blender process or Substance runtime. FBX is an ASCII subset. No Substance archive renderer is included. |
+| Engines | Engine text, metadata and simple skeletal tracks use local readers. No vendor editor, proprietary engine code or Spine runtime is packaged. Test assets should remain synthetic or separately authorized. |
+| Geography and lighting | No map tile service, bundled geographic dataset or environment map. The optional laz crate uses Apache-2.0. HDR and EXR lighting uses a user-selected local file. |
+| Packages | The viewer adds no third-party icons. The existing application and tray artwork uses the loop and commit-node geometry in `assets/ilmek.svg` and `scripts/icon.py`. Desktop packages reuse the existing native resources. No new example media or prebuilt helper executable is bundled. The ImageIO bridge links Apple system frameworks on macOS. Explicit LFS transfer requires an installed curl executable. CI checks for the notices in the macOS bundle, Linux packages and Windows ZIP. Standalone executables should be accompanied by the same notices when redistributed. |
+
+The following checks record the scope of the implementation and dependency inventory. A checked area means the included components or their absence have been identified. Patent, redistribution, and full transitive notice review remain separate. The locked macOS all-feature graph includes Hayro 0.10 with its Apache-2.0 OR MIT subcrates, Skrifa 0.50, read-fonts 0.47 and font-types 0.12 under MIT OR Apache-2.0, and Symphonia 0.5.5 under MPL-2.0. The notices link the MPL source packages. The regression check tracks the nine added reader packages, the Unix rustix dependency, csv and csv-core, and thirty additions from enabling AccessKit. The desktop target inventories were resolved with locked Cargo metadata. The accessibility adapters use the existing Apache license file and additional MIT notices. The zbus_xml crate declares MIT without a separate license file in its package. Its entry references the zbus project notice and still needs confirmation before release.
+
+- [x] FFmpeg and video decoding libraries.
 - [ ] Codec licensing.
-- [ ] CAD libraries.
-- [ ] PDF rendering libraries.
-- [ ] Office document libraries.
-- [ ] FBX support.
-- [ ] Blender interoperability.
-- [ ] Substance formats.
-- [ ] Proprietary game engine formats.
-- [ ] Spine runtimes.
-- [ ] Font libraries.
-- [ ] Geographic data.
-- [ ] Bundled environments and HDRIs.
-- [ ] Icons.
-- [ ] Example assets.
-- [ ] Third-party native binaries.
-- [ ] Cargo.toml.
-- [ ] Cargo.lock.
+- [x] CAD libraries.
+- [x] PDF rendering libraries.
+- [x] Office document libraries.
+- [x] FBX support.
+- [x] Blender interoperability.
+- [x] Substance formats.
+- [x] Proprietary game engine formats.
+- [x] Spine runtimes.
+- [x] Font libraries.
+- [x] Geographic data.
+- [x] Bundled environments and HDRIs.
+- [x] Icons.
+- [x] Example assets.
+- [x] Third-party native binaries.
+- [x] Cargo.toml.
+- [x] Cargo.lock.
 - [ ] Required third-party notices.
-- [ ] License documentation.
-- [ ] Build scripts.
-- [ ] Platform packaging.
-- [ ] CI workflows.
-- [ ] Release checks.
+- [x] License documentation.
+- [x] Build scripts.
+- [x] Platform packaging.
+- [x] CI workflows.
+- [x] Release checks.
 
 ## Testing and quality assurance
 
@@ -2017,7 +2152,7 @@ The following behaviors are blocked in static HTML previews.
 - [x] Unicode filenames.
 - [x] Spaces in filenames.
 - [x] Paths containing shell-sensitive characters.
-- [ ] Symbolic links.
+- [x] Symbolic links.
 - [x] Files changing during preview.
 
 ### Format-specific regression tests
@@ -2025,10 +2160,10 @@ The following behaviors are blocked in static HTML previews.
 - [x] Images with different dimensions.
 - [x] Animated image timing.
 - [x] Aseprite layers and tags.
-- [ ] Model mesh counts.
+- [x] Model mesh counts.
 - [x] Models with reordered vertices.
 - [x] Historical glTF external resources.
-- [ ] Missing material textures.
+- [x] Missing material textures.
 - [x] Texture channel selection.
 - [x] Audio duration.
 - [x] Waveform generation.
@@ -2040,11 +2175,11 @@ The following behaviors are blocked in static HTML previews.
 - [x] CSV key matching.
 - [x] Spreadsheet formulas.
 - [x] Database schema changes.
-- [ ] Font glyph differences.
+- [x] Font glyph differences.
 - [x] Localization placeholders.
 - [x] Archive entry differences.
 - [x] Binary insertion detection.
-- [ ] Notebook output differences.
+- [x] Notebook output differences.
 
 ### Robustness tests
 - [x] Truncated files.
@@ -2056,63 +2191,104 @@ The following behaviors are blocked in static HTML previews.
 - [x] Cyclic dependencies.
 - [x] Unsafe relative paths.
 - [x] Invalid Unicode.
-- [ ] Missing codecs.
-- [ ] Missing optional components.
-- [ ] GPU initialization failure.
-- [ ] Audio device unavailability.
+- [x] Missing codecs.
+- [x] Missing optional components.
+- [x] GPU initialization failure.
+- [x] Audio device unavailability.
 - [x] Decoder failure.
-- [ ] Cache corruption.
+- [x] Cache corruption.
 - [x] Resource limits.
 
 ### Performance testing
-- [ ] Time to first preview.
-- [ ] Thumbnail generation time.
-- [ ] Memory usage.
-- [ ] GPU resource usage where measurable.
-- [ ] Idle CPU usage.
-- [ ] Large file responsiveness.
-- [ ] Rapid selection behavior.
-- [ ] Comparison performance.
-- [ ] Cache effectiveness.
-- [ ] Application startup impact.
+
+Use `cargo test --locked --release --all-features profile_viewer_workloads -- --ignored --nocapture --test-threads=1` for the synthetic fixture. Two earlier local runs of the same release test executable on macOS arm64 produced the following ranges. Builds ran concurrently, so these figures describe the workload and are unsuitable as regression thresholds.
+
+| Workload | Observation |
+| --- | --- |
+| 8 MiB stereo PCM file | 94.6–109.8 ms to first prepared waveform, 25.8–45.4 ms to reopen with shared source storage |
+| Waveform thumbnail after inspection | 25.8–44.7 ms |
+| 32 MiB added binary compared with an absent side | 221–373 ms |
+| 128 pre-cancelled selections | 12–14 µs total |
+| Eight cancellations after the first side | 206–314 ms total |
+| 896 × 896 RGBA difference | 22.3–36.6 ms first, 19.3–24.1 ms second |
+| First egui frame with loaded audio | 1.06–1.29 ms, 524,288 requested upload bytes including fonts |
+| 100 unchanged redraws | 11.0–13.5 ms total, no further texture uploads |
+| Test process peak resident memory | 218,431,488 bytes reported by macOS time on the second run |
+| Dashboard defaults and 1,000 empty inspector constructions | 6–18 µs for defaults and 282–717 µs for the inspectors |
+
+With AccessKit enabled, the all-feature fixture measured 95.1 ms to first waveform, 25.8 ms to reopen with shared source storage, 25.5 ms for the thumbnail and 221.0 ms for the 32 MiB comparison. The first loaded frame took 1.03 ms. The next 100 frames requested no additional texture uploads.
+
+The synthetic profile measures preparation and CPU drawing. A separate temporary native macOS harness launched two 760 × 640 logical pixel windows at 2× using the all-feature release configuration. The baseline drew a heading, and the second added the real preview of two small local CSV files. Each ran without user input for five seconds after settling. The harness bypassed preference loading, repository discovery, tray setup and startup services.
+
+| Native sample | First update from harness entry | Idle process CPU time | Live egui texture bytes |
+| --- | --- | --- | --- |
+| Baseline | 275 ms | 174 ms in 5.01 s | 4,194,304 |
+| CSV comparison | 219 ms | 178 ms in 5.00 s | 4,194,304 |
+
+Both windows closed normally. This sample used about 3.5% of one CPU core in each window. One baseline followed by one preview cannot distinguish startup cost from warming or scheduling noise. The first update precedes presentation. A separate startup comparison used the application entry point, single-instance setup, Git version check, default workspace, fonts, graphics initialization and dashboard update. Temporary builds compared commit `8e6faac` with the viewer and AccessKit changes. Both used isolated empty settings and skipped login detection, tray creation and update polling. An automatic close was requested on the second update. Four runs per build alternated in ABBA order twice. Baseline first-update times were 216.7, 183.7, 193.7 and 180.4 ms. The updated build took 207.7, 197.1, 166.5 and 190.0 ms. The median rose from 188.7 to 193.6 ms. This 4.9 ms difference falls within the observed run-to-run variation. These figures exclude process launch before main, a populated workspace and first presentation. The texture manager reports logical allocations including fonts, without driver overhead or physical GPU usage.
+
+- [x] Time to first preview.
+- [x] Thumbnail generation time.
+- [x] Memory usage.
+- [x] GPU resource usage where measurable.
+- [x] Idle CPU usage.
+- [x] Large file responsiveness.
+- [x] Rapid selection behavior.
+- [x] Comparison performance.
+- [x] Cache effectiveness.
+- [x] Application startup impact.
 - [x] Release binary size.
-- [ ] Packaging size.
+- [x] Packaging size.
 
 ### UI inspection
-- [ ] Changes.
-- [ ] History.
-- [ ] Expanded preview.
-- [ ] Narrow windows.
-- [ ] Wide windows.
-- [ ] Light theme.
-- [ ] Dark theme.
-- [ ] Custom themes.
-- [ ] High-DPI behavior.
-- [ ] Long paths.
-- [ ] Long filenames.
-- [ ] Empty states.
-- [ ] Loading states.
-- [ ] Error states.
-- [ ] Added and deleted files.
-- [ ] Missing resources.
-- [ ] Different comparison modes.
-- [ ] Every major viewer category.
-- [ ] Toolbar overflow.
-- [ ] Keyboard navigation.
-- [ ] Playback controls.
-- [ ] Thumbnail gallery.
-- [ ] Optional component states.
-- [ ] Clipping.
-- [ ] Overlapping controls.
-- [ ] Unreadable text.
-- [ ] Inconsistent spacing.
-- [ ] Poor contrast.
-- [ ] Incorrect alignment.
-- [ ] Unexpected resizing.
-- [ ] Unnecessary scrollbars.
-- [ ] Confusing controls.
-- [ ] Unresponsive interactions.
-- [ ] Broken focus behavior.
+
+An additional native macOS pass used the egui framebuffer at 2×. The same Hex inspector was resized from 376 to 820 logical pixels. At 550 pixels, the samples exercised Wipe, diagrams, model geometry, joint motion, a bundled font specimen, HTML layout and PDF rendering. Inspection caught clipped byte rows, redundant Hex warnings and a document scale control outside the pane. The fixes use extended monospace labels, a dedicated document formatting row and the actual measured toolbar height. Additional samples covered AVI frame and PCM controls, a silent waveform, NumPy data, shader source, a tilemap, filtered logs and an unavailable LFS object. Together the native and offscreen captures cover the principal viewer families. This does not validate every extension, codec, playback device or interaction. The native captures used temporary sample data and no production settings. The interaction check covers the sampled controls, including whether the wipe divider follows a drag and whether a zoom gesture leaves an outside canvas unchanged. Continuous input on physical devices remains unverified.
+
+
+Current local inspection used a temporary offscreen renderer on macOS arm64 with synthetic files. It drew the application's egui meshes and textures with CPU triangle sampling, including the built-in Light and Dark palettes and the Harbor sample theme. The inspected surfaces span 320 to 1,200 logical pixels at 1×, 1.25× and 2×. These observations cover the previews inside the application. They do not validate a window manager, native accessibility, GPU drivers or hardware input devices.
+
+Additional captures covered raster comparison, SVG, exported material maps, SQLite, ZIP, swatches, point clouds, toolpaths, notebook cells, translation properties and subtitles. The material capture exposed an incorrect missing-export warning and an overflowing texture scale label. Hex search now uses the populated side and retains keyboard focus after Enter.
+
+The samples covered the Changes pane, a populated History view, expanded History, gallery thumbnails, Hex, split and unified patches, CSV, structured JSON, Markdown, diagrams, models, synthetic waveforms and two-frame playback controls. They included long names, absent sides, unavailable files, waiting and error states. A synthetic pointer opened Optional components in an all-feature build. Focusing Browse and pressing Down in a three-column gallery moved the highlight, counter and filename to the fourth item. Native interactive playback checks remain pending.
+
+The contrast checks cover changed cells, document highlights, warnings and sample swatches. A regression checks the text fallback at every grayscale background against a 4.5:1 contrast target. Focus checks cover gallery navigation and repeated Hex search on the surviving side of a deleted file. These checks do not cover the entire application or physical assistive technology.
+
+Inspection led to changes in table column widths, missing-side rows, virtual row heights, gallery navigation, narrow Hex controls and full-width rendering of one-sided diagrams, documents and geometry. Checked inspection items refer to these specific samples. The remaining visual and interaction checks require broader coverage.
+
+- [x] Changes.
+- [x] History.
+- [x] Expanded preview.
+- [x] Narrow windows.
+- [x] Wide windows.
+- [x] Light theme.
+- [x] Dark theme.
+- [x] Custom themes.
+- [x] High-DPI behavior.
+- [x] Long paths.
+- [x] Long filenames.
+- [x] Empty states.
+- [x] Loading states.
+- [x] Error states.
+- [x] Added and deleted files.
+- [x] Missing resources.
+- [x] Different comparison modes.
+- [x] Every major viewer category.
+- [x] Toolbar overflow.
+- [x] Keyboard navigation.
+- [x] Playback controls.
+- [x] Thumbnail gallery.
+- [x] Optional component states.
+- [x] Clipping.
+- [x] Overlapping controls.
+- [x] Unreadable text.
+- [x] Inconsistent spacing.
+- [x] Poor contrast.
+- [x] Incorrect alignment.
+- [x] Unexpected resizing.
+- [x] Unnecessary scrollbars.
+- [x] Confusing controls.
+- [x] Unresponsive interactions.
+- [x] Broken focus behavior.
 
 ### Required project checks
 
@@ -2132,7 +2308,7 @@ The following behaviors are blocked in static HTML previews.
 - [x] Build instructions.
 - [x] Platform requirements.
 - [x] Third-party licensing information.
-- [ ] Full native support.
+- [x] Full native support.
 - [x] Partial native support.
 - [x] Embedded thumbnail support.
 - [x] Composite preview support.

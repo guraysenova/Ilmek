@@ -9,12 +9,16 @@ mod ase;
 mod audio;
 mod avi;
 mod binary;
+mod blend;
+mod bounded;
 mod certificate;
 mod changeset;
+pub(super) mod containers;
 mod data;
 mod diagram;
 mod document;
 mod drawing;
+mod duckdb;
 mod embedded;
 mod engine;
 mod engineering;
@@ -23,23 +27,33 @@ mod exchange;
 mod formats;
 mod gltf;
 mod grid;
+mod hdf;
 mod headers;
-mod image_info;
+pub(super) mod image_info;
+mod layout;
+pub(super) mod lfs;
 mod locale;
 mod material;
 mod media;
 mod netcdf;
 mod office;
+#[cfg(feature = "audio-output")]
+mod opus;
 mod package;
+mod parquet;
 mod particles;
 mod parts;
 mod plot;
+#[cfg(feature = "studio-preview")]
+mod projects;
 mod references;
+mod resources;
 mod rig;
 mod scene;
 mod schema;
 mod science;
 mod score;
+mod seven;
 mod spatial;
 mod spectrum;
 mod sprites;
@@ -47,12 +61,18 @@ mod sqlite;
 pub(super) mod stats;
 mod structured;
 mod studio;
+mod substance;
 mod text;
 pub(super) mod thumb;
 mod timeline;
+#[cfg(feature = "video-preview")]
+mod video;
+pub(super) use timeline::blob_sizes;
 mod tracker;
 mod typeface;
+mod usdc;
 mod uv;
+mod xcf;
 
 fn json_kind(value: &str) -> &'static str {
     match value.as_bytes().first() {
@@ -67,17 +87,97 @@ fn json_kind(value: &str) -> &'static str {
 type Fields = BTreeMap<String, String>;
 #[derive(Default, Clone)]
 struct Asset {
+    source_charge: Option<std::sync::Arc<cache::Reservation<'static>>>,
+    #[cfg(feature = "audio-output")]
+    prepared: Option<std::sync::Arc<[u8]>>,
     capabilities: registry::Capabilities,
     changed_faces: Vec<bool>,
+    distances: Vec<f32>,
+    layers: BTreeMap<String, Vec<usize>>,
     parts: Option<std::sync::Arc<parts::Parts>>,
     rig: Option<std::sync::Arc<rig::Rig>>,
     material: Option<material::Library>,
+    mermaid: Option<diagram::Graph>,
+    blocks: Vec<layout::Block>,
     unavailable: bool,
+    missing_object: Option<lfs::Object>,
     bytes: std::sync::Arc<[u8]>,
     fields: Fields,
     plot: plot::Plot,
 }
+fn only_present(present: [bool; 2]) -> Option<usize> {
+    match present {
+        [true, false] => Some(0),
+        [false, true] => Some(1),
+        _ => None,
+    }
+}
 impl Asset {
+    // Include the owned buffers retained alongside the original file. Skip
+    // complex or dependency-backed views until their allocation costs are known.
+    fn cache_size(&self) -> Option<usize> {
+        use plot::Plot;
+        fn allocated<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        if self.rig.is_some()
+            || self.material.is_some()
+            || self.mermaid.is_some()
+            || self.missing_object.is_some()
+            || !self.blocks.is_empty()
+        {
+            return None;
+        }
+        let mut bytes = size_of::<Self>()
+            + self.bytes.len()
+            + allocated(&self.changed_faces)
+            + allocated(&self.distances);
+        #[cfg(feature = "audio-output")]
+        if let Some(wav) = &self.prepared {
+            bytes = bytes.checked_add(wav.len())?;
+        }
+        if let Some(parts) = &self.parts {
+            bytes = bytes.checked_add(parts.retained_bytes())?;
+        }
+        for (name, indices) in &self.layers {
+            bytes = bytes.checked_add(name.capacity() + allocated(indices) + 144)?;
+        }
+        for (name, value) in &self.fields {
+            bytes = bytes.checked_add(name.capacity() + value.capacity() + 144)?;
+        }
+        let extra = match &self.plot {
+            Plot::Animation(frames) => frames.iter().try_fold(allocated(frames), |n, f| {
+                n.checked_add(allocated(&f.pixels.pixels) + 128)
+            })?,
+            Plot::Mesh(v) => allocated(v),
+            Plot::Segments(v) => allocated(v),
+            Plot::Points(v) => allocated(v),
+            Plot::Palette(v) => allocated(v),
+            Plot::Audio(samples, img, envelope) => {
+                let base = allocated(samples)
+                    + img.as_ref().map_or(0, |img| allocated(&img.pixels))
+                    + allocated(&envelope.bands);
+                envelope
+                    .bands
+                    .iter()
+                    .try_fold(base, |n, b| n.checked_add(allocated(b)))?
+            }
+            Plot::None => 0,
+            _ => return None,
+        };
+        bytes.checked_add(extra)
+    }
+    fn pcm_tracks(&self) -> impl Iterator<Item = usize> + '_ {
+        self.fields
+            .range("AVI PCM · ".to_owned()..)
+            .take_while(|(k, _)| k.starts_with("AVI PCM · "))
+            .filter_map(|(k, _)| k.strip_prefix("AVI PCM · ")?.parse().ok())
+    }
+    fn has_sound(&self) -> bool {
+        self.capabilities.audio
+            || self.pcm_tracks().next().is_some()
+            || (self.bytes.starts_with(b"FSB5") && matches!(self.plot, plot::Plot::Audio(..)))
+    }
     fn describe(&self) -> String {
         use plot::Plot;
         if self.unavailable {
@@ -90,7 +190,7 @@ impl Asset {
         if self.capabilities.thumbnail {
             features.push("Thumbnail candidate")
         }
-        if self.capabilities.audio && cfg!(feature = "audio-output") {
+        if self.has_sound() && cfg!(feature = "audio-output") {
             features.push("Audio controls")
         }
         if self.fields.keys().any(|key| key.starts_with("Resource · ")) {
@@ -142,7 +242,11 @@ impl Source {
     fn related(&self, reference: &str) -> Option<Self> {
         let mut parts: Vec<_> = self.name().split('/').collect();
         parts.pop()?;
-        if reference.contains(['\\', ':', '\0']) || reference.starts_with('/') {
+        if reference.len() > 4096
+            || reference.chars().any(char::is_control)
+            || reference.contains(['\\', ':', '\0'])
+            || reference.starts_with('/')
+        {
             return None;
         }
         for part in reference.split('/') {
@@ -152,11 +256,7 @@ impl Source {
                     parts.pop()?;
                 }
                 "" => return None,
-                s if s.trim_end_matches([' ', '.']).eq_ignore_ascii_case(".git")
-                    || s.ends_with([' ', '.']) =>
-                {
-                    return None
-                }
+                s if protected_component(s) || s.ends_with([' ', '.']) => return None,
                 s => parts.push(s),
             }
         }
@@ -185,7 +285,9 @@ pub(super) fn pointer(data: &[u8]) -> Option<(&str, u64)> {
         .then_some((id, size))
 }
 pub(super) fn content(source: &Source, root: &Path) -> Result<(Vec<u8>, Option<String>), String> {
-    let data = source.bytes(root, 32)?;
+    resolve(source.bytes(root, 32)?, root)
+}
+fn resolve(data: Vec<u8>, root: &Path) -> Result<(Vec<u8>, Option<String>), String> {
     let Some((id, size)) = pointer(&data) else {
         return Ok((data, None));
     };
@@ -199,11 +301,16 @@ pub(super) fn content(source: &Source, root: &Path) -> Result<(Vec<u8>, Option<S
     if size > limit * 1024 * 1024 {
         return Err(unavailable);
     }
+    if let Some(bytes) = lfs::cached(root, id, size) {
+        return Ok((bytes, Some(id.to_owned())));
+    }
     let common = if root.join(".git").is_file() {
-        let out = git(root)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()
-            .map_err(|_| unavailable.clone())?;
+        let out = process::collect(
+            preview_git(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+            65536,
+            &|| false,
+        )
+        .map_err(|_| unavailable.clone())?;
         if !out.status.success() {
             return Err(unavailable);
         }
@@ -227,12 +334,170 @@ pub(super) fn content(source: &Source, root: &Path) -> Result<(Vec<u8>, Option<S
     }
     Ok((bytes, Some(id.to_owned())))
 }
+// Keep source identity for Hex if a decoder unwinds. Drop all partially
+// constructed geometry, tracks and fields, and never cache this result.
+fn guard_parser(asset: &mut Asset, decode: impl FnOnce(&mut Asset)) -> bool {
+    let fields = asset.fields.clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(asset))).is_ok() {
+        return true;
+    }
+    *asset = Asset {
+        fields,
+        ..Default::default()
+    };
+    formats::field(
+        &mut asset.fields,
+        "Preview issue",
+        "The reader stopped unexpectedly. Open Hex to inspect this file or retry the preview.",
+    );
+    false
+}
+fn decode_asset(root: &Path, src: &Source, bytes: &[u8], kind: String, a: &mut Asset) {
+    headers::inspect(bytes, &mut a.fields);
+    if bytes.contains(&0) && !bytes.is_empty() {
+        let mut bins = [0usize; 16];
+        for b in bytes.iter() {
+            bins[usize::from(*b >> 4)] += 1
+        }
+        a.fields
+            .insert("Byte counts · high nibble 0–F".into(), format!("{bins:?}"));
+    }
+    if let Some(mime) = registry::mime(&kind) {
+        a.fields.insert("Media type".into(), mime.into());
+    }
+    a.capabilities = registry::registered(&kind);
+    if a.capabilities == registry::Capabilities::default()
+        && registry::lookup(src.name()) == registry::Capabilities::default()
+    {
+        formats::field(
+            &mut a.fields,
+            "Preview support",
+            "No specialized viewer recognized this file. Use Patch for text or Hex for bytes.",
+        );
+    }
+    if kind == "mtl" {
+        a.material = material::read(root, src, bytes, &mut a.fields);
+    } else if kind == "sbsar" {
+        a.material = material::exports(root, src, &mut a.fields);
+    }
+    if matches!(kind.as_str(), "glb" | "gltf" | "json" | "bvh") {
+        a.rig = rig::read(root, src, bytes, &kind, &mut a.fields).map(std::sync::Arc::new);
+    }
+    if matches!(kind.as_str(), "md" | "markdown") && bytes.len() <= 2 * 1024 * 1024 {
+        a.mermaid = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|t| diagram::fenced(t, &mut a.fields));
+    }
+    a.plot = formats::analyse_as(root, src, bytes, &mut a.fields, kind);
+    #[cfg(feature = "audio-output")]
+    if (a.fields.get("Codec").is_some_and(|v| v == "Opus") && bytes.starts_with(b"OggS"))
+        || (bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            && a.fields.values().any(|v| v == "A_OPUS"))
+    {
+        let decoded = std::panic::catch_unwind(|| {
+            if bytes.starts_with(b"OggS") {
+                opus::wave(bytes)
+            } else {
+                media::opus_track(bytes)
+            }
+        })
+        .ok()
+        .flatten();
+        if let Some((wav, limited)) = decoded {
+            a.fields.remove("Audio");
+            a.fields.remove("Preview support");
+            let mut stats = Fields::default();
+            if let Some(plot) = formats::wav(&wav, &mut stats) {
+                stats.remove("Codec");
+                a.fields.extend(stats);
+                a.fields.insert(
+                    "Opus playback".into(),
+                    if limited {
+                        "First 60 seconds"
+                    } else {
+                        "48 kHz PCM"
+                    }
+                    .into(),
+                );
+                if matches!(a.plot, plot::Plot::None | plot::Plot::Audio(..)) {
+                    a.plot = plot;
+                }
+                a.prepared = Some(wav.into());
+                a.capabilities.audio = true;
+            }
+        } else {
+            a.fields.insert(
+                "Opus playback".into(),
+                "Invalid or unsupported stream".into(),
+            );
+        }
+    }
+    if a.fields.contains_key("Ticks per quarter")
+        && matches!(
+            a.fields.get("MIDI format").map(String::as_str),
+            Some("0" | "1")
+        )
+        && matches!(&a.plot,plot::Plot::Table(table) if !table.rows.is_empty())
+    {
+        a.capabilities.audio = true;
+        a.fields.insert("MIDI playback".into(),"Local sine tones · first 4096 completed notes and 60 seconds · no pedals, programs or percussion samples".into());
+    }
+    a.blocks = match &a.plot {
+        plot::Plot::Graph(g) => g.blocks.clone(),
+        plot::Plot::Document(lines) => lines
+            .iter()
+            .filter_map(|l| l.block.clone())
+            .take(256)
+            .collect(),
+        _ => vec![],
+    };
+    if matches!(a.plot, plot::Plot::Segments(_)) {
+        for (key, value) in &a.fields {
+            if let (Some(i), Some((layer, _))) = (
+                key.strip_prefix("Route ")
+                    .and_then(|s| s.parse::<usize>().ok()),
+                value.split_once(" ["),
+            ) {
+                if !layer.is_empty() {
+                    a.layers.entry(layer.to_owned()).or_default().push(i);
+                }
+            }
+        }
+    }
+    embedded::metadata(bytes, &mut a.fields);
+    studio::metrics(&a.plot, &mut a.fields);
+    if !settings::current().skip_analysis {
+        a.parts = parts::analyse(a.plot.geometry(), &mut a.fields).map(std::sync::Arc::new);
+    }
+}
 fn inspect(root: &Path, src: &Source) -> Asset {
     let mut a = Asset::default();
     if matches!(src, Source::Absent) {
         return a;
     }
-    match content(src, root) {
+    if let Some(target) = src.link_text(root) {
+        formats::field(
+            &mut a.fields,
+            "File type",
+            "Symbolic link · target was not opened",
+        );
+        formats::field(&mut a.fields, "Link target", &target);
+        a.bytes = target.into_bytes().into();
+        return a;
+    }
+    let resolved = src.bytes(root, 32).and_then(|data| {
+        let candidate = pointer(&data).map(|(id, size)| lfs::Object {
+            id: id.into(),
+            size,
+            root: root.to_owned(),
+        });
+        let result = resolve(data, root);
+        if result.is_err() {
+            a.missing_object = candidate;
+        }
+        result
+    });
+    match resolved {
         Err(e) => {
             a.unavailable = true;
             a.fields.insert("Unavailable".into(), e);
@@ -245,7 +510,13 @@ fn inspect(root: &Path, src: &Source) -> Asset {
             let kind = registry::detect(src.name(), &bytes);
             let independent = matches!(
                 kind.as_str(),
-                "stl"
+                "3ds"
+                    | "pfm"
+                    | "fit"
+                    | "fits"
+                    | "unitypackage"
+                    | "fcstd"
+                    | "stl"
                     | "ply"
                     | "gcode"
                     | "gco"
@@ -286,6 +557,14 @@ fn inspect(root: &Path, src: &Source) -> Asset {
                     return hit;
                 }
             }
+            let Some(charge) = cache::source(bytes.len()) else {
+                a.unavailable = true;
+                a.fields.insert(
+                    "Unavailable".into(),
+                    "Preview source budget reached. Close other previews and retry.".into(),
+                );
+                return a;
+            };
             if let Some((id, size)) = pointer(&bytes) {
                 a.fields.insert(
                     "Git LFS pointer".into(),
@@ -297,55 +576,14 @@ fn inspect(root: &Path, src: &Source) -> Asset {
             }
             a.fields.insert("Bytes".into(), bytes.len().to_string());
             a.fields.insert("SHA-256".into(), key.digest());
-            headers::inspect(&bytes, &mut a.fields);
-            if bytes.contains(&0) && !bytes.is_empty() {
-                let mut bins = [0usize; 16];
-                for b in bytes.iter() {
-                    bins[usize::from(*b >> 4)] += 1
-                }
-                a.fields
-                    .insert("Byte counts · high nibble 0–F".into(), format!("{bins:?}"));
-            }
-            if let Some(mime) = registry::mime(&kind) {
-                a.fields.insert("Media type".into(), mime.into());
-            }
-            a.capabilities = registry::registered(&kind);
-            if kind == "mtl" {
-                a.material = material::read(root, src, &bytes, &mut a.fields);
-            }
-            if matches!(kind.as_str(), "glb" | "gltf" | "json") {
-                a.rig = rig::read(root, src, &bytes, &kind, &mut a.fields).map(std::sync::Arc::new);
-            }
-            a.plot = formats::analyse_as(root, src, &bytes, &mut a.fields, kind);
-            embedded::metadata(&bytes, &mut a.fields);
-            studio::metrics(&a.plot, &mut a.fields);
-            a.parts = parts::analyse(a.plot.geometry(), &mut a.fields).map(std::sync::Arc::new);
+            let decoded =
+                guard_parser(&mut a, |asset| decode_asset(root, src, &bytes, kind, asset));
+            a.source_charge = Some(charge);
             a.bytes = bytes.into();
-            if independent {
-                use plot::Plot;
-                let extra = match &a.plot {
-                    Plot::Animation(frames) => frames
-                        .iter()
-                        .map(|f| f.pixels.pixels.len() * 4 + 128)
-                        .sum::<usize>(),
-                    Plot::Mesh(t) => t.capacity() * 128,
-                    Plot::Segments(s) => s.capacity() * 32,
-                    Plot::Points(p) => p.capacity() * 12,
-                    Plot::Audio(v, s, e) => {
-                        v.capacity() * 4
-                            + s.as_ref().map_or(0, |img| img.pixels.len() * 4)
-                            + e.bands.iter().map(|v| v.capacity() * 4).sum::<usize>()
-                    }
-                    Plot::Palette(c) => c.capacity() * 4,
-                    Plot::None => 0,
-                    _ => usize::MAX,
-                };
-                let size = a.bytes.len()
-                    + a.fields
-                        .iter()
-                        .map(|(k, v)| k.len() + v.len() + 144)
-                        .sum::<usize>();
-                CACHE.with(|c| c.borrow_mut().put(key, &a, size.saturating_add(extra)));
+            if decoded && independent {
+                if let Some(size) = a.cache_size() {
+                    CACHE.with(|c| c.borrow_mut().put(key, &a, size));
+                }
             }
         }
     }
@@ -367,10 +605,19 @@ impl Pair {
     fn load(root: &Path, sources: [Source; 2]) -> Self {
         Self::try_load(root, sources, &|| false).unwrap()
     }
+    #[cfg(test)]
     fn try_load(
         root: &Path,
         sources: [Source; 2],
         cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        Self::load_reporting(root, sources, cancelled, |_, _| {})
+    }
+    fn load_reporting(
+        root: &Path,
+        sources: [Source; 2],
+        cancelled: &dyn Fn() -> bool,
+        mut ready: impl FnMut(usize, &Asset),
     ) -> Result<Self, String> {
         let check = || {
             if cancelled() {
@@ -383,13 +630,21 @@ impl Pair {
         check()?;
         let before = inspect(root, &before);
         check()?;
+        ready(0, &before);
+        check()?;
         let after = inspect(root, &after);
+        check()?;
+        ready(1, &after);
         check()?;
         let mut sides = [before, after];
         schema::compare(&mut sides);
-        studio::compare(&mut sides);
+        if !settings::current().skip_analysis {
+            studio::compare(&mut sides);
+        }
+        check()?;
         avi::ranges(&mut sides);
         archive::compare(&mut sides);
+        check()?;
         changeset::compare(&mut sides);
         let keys = sides
             .iter()
@@ -427,13 +682,72 @@ impl Pair {
         })
     }
 }
+// Each request owns a separate channel. Never publish half of a comparison
+// into the final Pair or copy the decoded pixel buffers into a progress event.
+struct SideSummary {
+    index: usize,
+    bytes: usize,
+    fields: usize,
+    detail: Option<String>,
+}
+impl SideSummary {
+    fn new(index: usize, asset: &Asset) -> Self {
+        Self {
+            index,
+            bytes: asset.bytes.len(),
+            fields: asset.fields.len(),
+            detail: [
+                "Unavailable",
+                "Dimensions",
+                "Video dimensions",
+                "Codec",
+                "Media type",
+                "File type",
+            ]
+            .iter()
+            .find_map(|&k| asset.fields.get(k).cloned()),
+        }
+    }
+}
+struct Progress {
+    rx: Receiver<SideSummary>,
+    summaries: Vec<SideSummary>,
+}
+impl Progress {
+    fn show(&mut self, ui: &mut Ui, sources: &[Source; 2]) {
+        self.summaries.extend(self.rx.try_iter());
+        ui.label(match self.summaries.len() {
+            0 => "Reading local files…",
+            1 => "Reading the second revision…",
+            _ => "Comparing revisions…",
+        });
+        for item in &self.summaries {
+            if matches!(sources[item.index], Source::Absent) {
+                continue;
+            }
+            let label = ["Before", "After"][item.index];
+            let detail = item.detail.as_deref().unwrap_or("");
+            let text = format!(
+                "{label} · {} B · {} fields  {detail}",
+                item.bytes, item.fields
+            );
+            ui.add(egui::Label::new(&text).truncate())
+                .on_hover_text(text);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Inspector {
+    progress: Option<Progress>,
     pair: HistoryLoad<Pair>,
+    downloads: [lfs::Panel; 2],
+    pub(super) invalidate_image: bool,
     pub patch: bool,
     active: Option<bool>,
     hex: bool,
     binary: binary::Controls,
+    hex_position: Option<(usize, usize, bool)>,
     query: String,
     initialized: bool,
     collapsed: bool,
@@ -444,7 +758,9 @@ pub(super) struct Inspector {
     branch: String,
     archive: archive::Browser,
     embedded: embedded::View,
+    resources_only: bool,
     translation_filter: usize,
+    language: String,
     tree: structured::Tree,
     slice: science::Slice,
     rig_view: rig::View,
@@ -452,6 +768,7 @@ pub(super) struct Inspector {
     offset: usize,
     camera: Option<plot::Camera>,
     material_view: material::View,
+    renders: [substance::Panel; 2],
     type_view: typeface::View,
     playback: animation::Playback,
     grid: grid::Grid,
@@ -486,7 +803,8 @@ impl Inspector {
         self.active = Some(true);
         self.hex = false;
     }
-    pub fn show(
+    #[cfg(test)]
+    fn show(
         &mut self,
         ui: &mut Ui,
         root: &Path,
@@ -495,8 +813,20 @@ impl Inspector {
         image: bool,
         binary: bool,
     ) -> bool {
+        self.navigate(ui, sources, image, binary);
+        chrome::workspace(ui, height, |ui, tools| {
+            self.content(ui, tools, root, sources, height, image)
+        })
+    }
+    pub(super) fn navigate(
+        &mut self,
+        ui: &mut Ui,
+        sources: &[Source; 2],
+        image: bool,
+        binary: bool,
+    ) {
         if sources.iter().all(|s| matches!(s, Source::Absent)) {
-            return false;
+            return;
         }
         if !self.initialized {
             self.initialized = true;
@@ -507,10 +837,11 @@ impl Inspector {
             self.audio.set_default_volume(prefs.volume);
         }
         let active = self.active.get_or_insert(binary && !image);
-        ui.horizontal_wrapped(|ui| {
+        chrome::bar(ui, |ui| {
             if image
                 && ui
-                    .selectable_label(self.timeline.is_none() && !*active && !self.patch, "Image")
+                    .choice(self.timeline.is_none() && !*active && !self.patch, "Image")
+                    .on_hover_text("Compare rendered images and pixel differences")
                     .clicked()
             {
                 self.timeline = None;
@@ -519,10 +850,11 @@ impl Inspector {
             }
             if !self.historical
                 && ui
-                    .selectable_label(
+                    .choice(
                         self.timeline.is_none() && !*active && (self.patch || !image),
                         "Patch",
                     )
+                    .on_hover_text("Read the Git diff as text")
                     .clicked()
             {
                 self.timeline = None;
@@ -530,7 +862,7 @@ impl Inspector {
                 self.patch = true
             }
             if ui
-                .selectable_label(self.timeline.is_none() && *active && !self.hex, "Preview")
+                .choice(self.timeline.is_none() && *active && !self.hex, "Preview")
                 .on_hover_text("Compare properties and structured content")
                 .clicked()
             {
@@ -539,7 +871,8 @@ impl Inspector {
                 self.hex = false
             }
             if ui
-                .selectable_label(self.timeline.is_none() && *active && self.hex, "Hex")
+                .choice(self.timeline.is_none() && *active && self.hex, "Hex")
+                .on_hover_text("Search the original bytes and jump between changed regions")
                 .clicked()
             {
                 self.timeline = None;
@@ -548,7 +881,10 @@ impl Inspector {
             }
             if !self.historical
                 && ui
-                    .selectable_label(self.timeline.is_some(), "Revisions")
+                    .choice(self.timeline.is_some(), "Revisions")
+                    .on_hover_text(
+                        "Choose two local commits to compare, including earlier filenames",
+                    )
                     .clicked()
             {
                 self.timeline = if self.timeline.is_some() {
@@ -559,7 +895,7 @@ impl Inspector {
             }
             if self.timeline.is_none()
                 && ui
-                    .selectable_label(self.references.is_some(), "References")
+                    .choice(self.references.is_some(), "References")
                     .on_hover_text("Search tracked files for this filename")
                     .clicked()
             {
@@ -573,7 +909,7 @@ impl Inspector {
                 && *active
                 && matches!(self.pair, HistoryLoad::Reading(..))
                 && ui
-                    .small_button("Cancel")
+                    .button("Cancel")
                     .on_hover_text("Stop waiting and skip remaining preview work")
                     .clicked()
             {
@@ -586,17 +922,20 @@ impl Inspector {
             if self.timeline.is_none()
                 && *active
                 && !matches!(self.pair, HistoryLoad::Reading(..))
-                && ui
-                    .small_button(if retry { "Retry" } else { "Reload" })
-                    .clicked()
+                && ui.button(if retry { "Retry" } else { "Reload" }).clicked()
             {
                 self.cancelled = false;
+                self.downloads = Default::default();
+                self.invalidate_image = true;
                 self.diagram = Default::default();
                 self.document = Default::default();
                 self.type_view = Default::default();
                 self.material_view = Default::default();
+                self.renders = Default::default();
                 self.branch.clear();
                 self.translation_filter = 0;
+                self.resources_only = false;
+                self.language.clear();
                 self.tree = Default::default();
                 self.slice = Default::default();
                 self.rig_view = Default::default();
@@ -610,6 +949,7 @@ impl Inspector {
                 self.camera = None;
                 self.pair = HistoryLoad::Idle;
                 self.binary = Default::default();
+                self.hex_position = None;
                 self.offset = 0
             }
         });
@@ -618,36 +958,153 @@ impl Inspector {
         {
             self.audio.stop()
         }
+        if !matches!(self.pair, HistoryLoad::Reading(..)) || self.timeline.is_some() || !*active {
+            self.progress = None
+        }
+        if self.timeline.is_some() || !*active {
+            if matches!(self.pair, HistoryLoad::Reading(..)) {
+                self.pair = HistoryLoad::Idle;
+            }
+            self.dependency = None;
+            self.downloads = Default::default();
+            self.renders = Default::default();
+        }
+        if self.timeline.is_some() {
+            self.references = None;
+        }
+        if self.hex || self.timeline.is_some() || !*active {
+            if let Some(camera) = &mut self.camera {
+                camera.suspend()
+            }
+            self.embedded = Default::default();
+            self.playback.suspend();
+        }
+    }
+    pub(super) fn content(
+        &mut self,
+        ui: &mut Ui,
+        tools: &mut Ui,
+        root: &Path,
+        sources: &[Source; 2],
+        height: f32,
+        image: bool,
+    ) -> bool {
+        if sources.iter().all(|s| matches!(s, Source::Absent)) {
+            return false;
+        }
+        let active = self.active.get_or_insert(false);
         if let Some(t) = &mut self.timeline {
             let source = if matches!(sources[1], Source::Absent) {
                 &sources[0]
             } else {
                 &sources[1]
             };
-            t.draw(ui, root, source, image, height);
+            t.draw(ui, tools, root, source, image, height);
             return true;
         }
         if let Some(refs) = &mut self.references {
-            refs.draw(ui, root, sources)
+            refs.draw(ui, tools, root, sources)
         }
         if !*active {
             return false;
+        }
+        if self.cancelled || !matches!(self.pair, HistoryLoad::Ready(Ok(_))) {
+            chrome::heading(tools, "File details");
+            for (source, name) in sources.iter().zip(["Before", "After"]) {
+                chrome::detail(tools, name, &source.revision());
+            }
         }
         if self.cancelled {
             ui.weak("Preview cancelled. Choose Retry to load it again.");
             return true;
         }
-        let path = root.to_owned();
-        let src = sources.clone();
+        let request = matches!(self.pair, HistoryLoad::Idle).then(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(2);
+            self.progress = Some(Progress {
+                rx,
+                summaries: vec![],
+            });
+            (root.to_owned(), sources.clone(), tx, ui.ctx().clone())
+        });
         let Some(pair) = self.pair.request(ui, false, move |cancelled| {
-            Pair::try_load(&path, src, cancelled)
+            let (path, src, tx, ctx) = request.ok_or("Missing preview request")?;
+            Pair::load_reporting(&path, src, cancelled, |i, a| {
+                if tx.try_send(SideSummary::new(i, a)).is_ok() {
+                    ctx.request_repaint()
+                }
+            })
         }) else {
+            if matches!(self.pair, HistoryLoad::Reading(..)) {
+                if let Some(progress) = &mut self.progress {
+                    progress.show(ui, sources)
+                } else {
+                    ui.label("Reading local files…");
+                }
+            } else {
+                self.progress = None
+            }
             return true;
         };
-        if !self.hex && self.type_view.controls(ui, pair) {
+        self.progress = None;
+        let file_details = |tools: &mut Ui, pair: &Pair| {
+            chrome::heading(tools, "File details");
+            for (i, side) in pair.sides.iter().enumerate() {
+                let size = if matches!(sources[i], Source::Absent) {
+                    "Absent".to_owned()
+                } else if side.unavailable {
+                    "Unavailable".to_owned()
+                } else {
+                    chrome::bytes(side.bytes.len())
+                };
+                chrome::detail(tools, ["Before", "After"][i], &size);
+            }
+        };
+        if self.hex {
+            file_details(tools, pair);
+        }
+        let mut reload = false;
+        for (i, side) in pair.sides.iter().enumerate() {
+            if let Some(key) = &side.missing_object {
+                ui.push_id(("LFS", i), |ui| {
+                    ui.strong(format!(
+                        "{} · LFS · {} bytes",
+                        ["Before", "After"][i],
+                        key.size
+                    ));
+                    reload |= self.downloads[i].show(ui, key);
+                });
+            }
+        }
+        if reload {
+            let historical = self.historical;
+            *self = Self {
+                historical,
+                active: Some(true),
+                invalidate_image: true,
+                ..Default::default()
+            };
+            ui.ctx().request_repaint();
+            return true;
+        }
+        if !self.hex && self.type_view.controls(tools, pair) {
             self.playback = Default::default();
         }
-        if !self.hex && self.material_view.controls(ui, &mut pair.sides) {
+        if !self.hex {
+            for (i, side) in pair.sides.iter_mut().enumerate() {
+                if self.renders[i].show(tools, root, &sources[i], i, side) {
+                    self.material_view = Default::default();
+                    pair.keys = pair
+                        .sides
+                        .iter()
+                        .flat_map(|s| s.fields.keys().cloned())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    break;
+                }
+            }
+        }
+        if !self.hex && self.material_view.controls(tools, &mut pair.sides) {
             self.camera = None;
         }
         let sides = &pair.sides;
@@ -656,12 +1113,21 @@ impl Inspector {
         }
         let width = ui.available_width();
         for (label, asset) in ["Before", "After"].into_iter().zip(sides) {
+            if let Some(issue) = asset
+                .fields
+                .get("Preview issue")
+                .or_else(|| asset.fields.get("Preview support"))
+                .filter(|_| !self.hex)
+            {
+                ui.label(format!("{label} · {issue}"));
+            }
             if let Some(error) = asset
                 .fields
                 .get("Unavailable")
                 .filter(|_| asset.unavailable)
             {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("{label} · {error}"));
+                let ink = layout::readable_ink(ui.visuals().panel_fill, ui.visuals().warn_fg_color);
+                ui.colored_label(ink, format!("{label} · {error}"));
             }
         }
         if self.hex && pair.unavailable() {
@@ -674,31 +1140,36 @@ impl Inspector {
                 ui.label("No bytes available. See Preview for details.");
                 return true;
             }
-            ui.horizontal_wrapped(|ui| {
+            let previous_offset = self.offset;
+            chrome::heading(tools, "Byte navigation");
+            chrome::bar(tools, |ui| {
                 ui.label("Byte offset");
                 ui.add(egui::DragValue::new(&mut self.offset).range(0..=len - 1));
                 if let Some(n) = pair.first {
-                    if ui.small_button(format!("First difference · {n}")).clicked() {
+                    if ui
+                        .button(format!("First · {n}"))
+                        .on_hover_text("Jump to the first differing byte")
+                        .clicked()
+                    {
                         self.offset = n
                     }
-                    ui.weak(format!("{} differing offsets", pair.changed_bytes));
-                    if ui.small_button("Previous").clicked() {
-                        self.offset = pair
-                            .regions
-                            .iter()
-                            .rev()
-                            .copied()
-                            .find(|&v| v < self.offset)
-                            .unwrap_or(n);
+
+                    for (back, label, key) in [
+                        (true, "Previous", egui::Key::F7),
+                        (false, "Next", egui::Key::F8),
+                    ] {
+                        if ui
+                            .button(label)
+                            .on_hover_text(format!("{label} changed region ({key:?})"))
+                            .clicked()
+                            || shortcut(ui, key)
+                        {
+                            self.offset =
+                                binary::region(&pair.regions, self.offset, back).unwrap_or(n);
+                        }
                     }
-                    if ui.small_button("Next").clicked() {
-                        self.offset = pair
-                            .regions
-                            .iter()
-                            .copied()
-                            .find(|&v| v > self.offset)
-                            .unwrap_or(n);
-                    }
+                    ui.end_row();
+                    ui.label(format!("{} differing offsets", pair.changed_bytes));
                     if pair.regions.len() == 4096 {
                         ui.weak("Navigation limited to 4096 regions");
                     }
@@ -706,107 +1177,97 @@ impl Inspector {
                     ui.weak("Identical bytes");
                 }
             });
+            if previous_offset != self.offset {
+                self.binary.cancel_search();
+            }
             let stride = self.binary.draw(
-                ui,
+                tools,
                 pair,
                 &mut self.offset,
                 if width < 640. { 8 } else { 16 },
             );
-            ScrollArea::both()
-                .id_salt(("hex", self.offset, stride))
-                .max_height(height)
-                .show_rows(
-                    ui,
-                    if width >= stride as f32 * 68. + 280. {
-                        22.
-                    } else {
-                        42.
-                    },
-                    (len - self.offset).div_ceil(stride),
-                    |ui, range| {
-                        for row in range {
-                            let start = self.offset + row * stride;
-                            let maps = [self.binary.mapping(pair, 0), self.binary.mapping(pair, 1)];
-                            let byte = |side: usize, pos: usize| {
-                                maps[side]
-                                    .real(pos)
-                                    .and_then(|n| sides[side].bytes.get(n))
-                                    .copied()
-                            };
-                            let mut labels = vec![];
-                            for (i, sign) in ["−", "+"].iter().enumerate() {
-                                let end = (start + stride).min(len);
-                                let offset = (start..end).find_map(|n| {
-                                    maps[i].real(n).filter(|pos| *pos < sides[i].bytes.len())
-                                });
-                                let label = offset
-                                    .map_or_else(|| "--------".into(), |n| format!("{n:08X}"));
-                                let mut text = format!("{sign} {label}  ");
-                                for pos in start..end {
-                                    match byte(i, pos) {
-                                        Some(b) => {
-                                            text += &format!(
-                                                "{b:02X}{}",
-                                                if byte(1 - i, pos) == Some(b) {
-                                                    " "
-                                                } else {
-                                                    "*"
-                                                }
-                                            )
-                                        }
-                                        None => text += "-- ",
+            let wide = width >= stride as f32 * 68. + 280.;
+            let line = ui.text_style_height(&egui::TextStyle::Monospace);
+            let row_height = if wide {
+                line
+            } else {
+                line * 2. + ui.spacing().item_spacing.y
+            };
+            let position = (self.offset, stride, wide);
+            let mut area = ScrollArea::both().id_salt("hex").max_height(height);
+            if self.hex_position.replace(position) != Some(position) {
+                area = area.scroll_offset(egui::Vec2::ZERO);
+            }
+            area.show_rows(
+                ui,
+                row_height,
+                (len - self.offset).div_ceil(stride),
+                |ui, range| {
+                    for row in range {
+                        let start = self.offset + row * stride;
+                        let maps = [self.binary.mapping(pair, 0), self.binary.mapping(pair, 1)];
+                        let byte = |side: usize, pos: usize| {
+                            maps[side]
+                                .real(pos)
+                                .and_then(|n| sides[side].bytes.get(n))
+                                .copied()
+                        };
+                        let mut labels = vec![];
+                        for (i, sign) in ["−", "+"].iter().enumerate() {
+                            let end = (start + stride).min(len);
+                            let offset = (start..end).find_map(|n| {
+                                maps[i].real(n).filter(|pos| *pos < sides[i].bytes.len())
+                            });
+                            let label =
+                                offset.map_or_else(|| "--------".into(), |n| format!("{n:08X}"));
+                            let mut text = format!("{sign} {label}  ");
+                            for pos in start..end {
+                                match byte(i, pos) {
+                                    Some(b) => {
+                                        text += &format!(
+                                            "{b:02X}{}",
+                                            if byte(1 - i, pos) == Some(b) {
+                                                " "
+                                            } else {
+                                                "*"
+                                            }
+                                        )
                                     }
+                                    None => text += "-- ",
                                 }
-                                text += "  ";
-                                text.extend((start..end).map(|pos| match byte(i, pos) {
-                                    Some(b) if b.is_ascii_graphic() => b as char,
-                                    Some(_) => '.',
-                                    None => ' ',
-                                }));
-                                labels.push(text);
                             }
-                            if width >= stride as f32 * 68. + 280. {
-                                ui.monospace(labels.join("    "));
-                            } else {
-                                for label in labels {
-                                    ui.monospace(label);
-                                }
+                            text += "  ";
+                            text.extend((start..end).map(|pos| match byte(i, pos) {
+                                Some(b) if b.is_ascii_graphic() => b as char,
+                                Some(_) => '.',
+                                None => ' ',
+                            }));
+                            labels.push(text);
+                        }
+                        let mut draw_line = |text: String| {
+                            ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
+                        };
+                        if wide {
+                            draw_line(labels.join("    "));
+                        } else {
+                            for label in labels {
+                                draw_line(label);
                             }
                         }
-                    },
-                );
+                    }
+                },
+            );
             return true;
         }
-        if sides.iter().any(|side| side.capabilities.audio) {
+        if sides.iter().any(Asset::has_sound) {
             #[cfg(feature = "audio-output")]
-            self.audio.show(ui, sides);
+            {
+                chrome::heading(tools, "Audio playback");
+                self.audio.show(tools, sides);
+            }
             #[cfg(not(feature = "audio-output"))]
             ui.weak("Playback requires a build with the audio-output feature.");
         }
-        ui.horizontal_wrapped(|ui|{
-            if !pair.unavailable(){
-                ui.weak(format!("{} changed bytes · {} fields",pair.changed_bytes,pair.keys.len()))
-                    .on_hover_text("Bytes at differing offsets, including any extra bytes on either side");
-            }
-            ui.menu_button("Details",|ui|{
-                ui.set_max_width(265.);
-                for (index,asset) in sides.iter().enumerate() {
-                    ui.strong(["Before","After"][index]);
-                    ui.label(sources[index].revision());
-                    if !matches!(sources[index],Source::Absent) {
-                        ui.label(asset.describe());
-                    }
-                }
-                ui.separator();
-                ui.checkbox(&mut self.collapsed,"Hide property table");
-                if ui.button("Copy property comparison as JSON").on_hover_text("Includes all displayed metadata and values, which may contain sensitive information").clicked() {
-                    if let Ok(json)=serde_json::to_string_pretty(&[&sides[0].fields,&sides[1].fields]) {
-                        ui.ctx().copy_text(json);
-                    }
-                    ui.close_menu();
-                }
-            });
-        });
         let paths = pair
             .keys
             .iter()
@@ -815,7 +1276,7 @@ impl Inspector {
             .take(32)
             .collect::<Vec<_>>();
         if !paths.is_empty() {
-            ui.menu_button("Referenced images", |ui| {
+            tools.menu_button("Referenced images", |ui| {
                 for path in paths {
                     if ui.button(path).clicked() {
                         let pair = sources
@@ -832,45 +1293,48 @@ impl Inspector {
             let mut close = false;
             ui.horizontal_wrapped(|ui| {
                 ui.label(name.as_str());
-                close = ui.small_button("Close image").clicked();
+                close = ui.button("Close image").clicked();
             });
             ui.push_id("related image", |ui| {
-                view.draw(ui, ["Before", "After"], height * 0.6)
+                tools.push_id("related controls", |tools| {
+                    view.draw_with(ui, tools, ["Before", "After"], height * 0.6)
+                });
             });
             if close {
                 self.dependency = None
             }
         }
-        self.archive.draw(ui, sides);
-        self.embedded.draw(ui, sides);
+        self.archive.draw(ui, tools, sides);
+        self.embedded.draw(ui, tools, sides);
         spatial::profile(ui, sides);
-        self.slice.draw(ui, sides);
-        self.rig_view.draw(ui, sides);
+        self.slice.draw(ui, tools, sides);
+        self.rig_view.draw(ui, tools, sides);
         if sides
             .iter()
             .any(|s| s.fields.contains_key("Notebook cells"))
         {
-            ui.checkbox(
+            tools.checkbox(
                 &mut self.ignore_execution,
                 "Hide execution counts in properties",
             );
         }
-        self.tree.draw(ui, sides);
-        let used = self.diagram.show(ui, sides, height);
+        self.tree.draw(ui, tools, sides);
+        layout::draw(ui, sides);
+        let used = self.diagram.show(ui, tools, sides, height);
         let used = if used > 0. {
             used
         } else {
-            self.grid.draw(ui, sides, height)
+            self.grid.draw(ui, tools, sides, height)
         };
         let used = if used > 0. {
             used
         } else {
-            self.document.show(ui, sides, height)
+            self.document.show(ui, tools, sides, height)
         };
         let used = if used > 0. {
             used
         } else {
-            self.playback.draw(ui, sides, height, root, sources)
+            self.playback.draw(ui, tools, sides, height, root, sources)
         };
         let used = if used > 0. {
             used
@@ -886,21 +1350,86 @@ impl Inspector {
             });
             #[cfg(feature = "audio-output")]
             self.audio.sync(camera);
-            let used = plot::show(ui, sides, camera, height);
+            if sides.iter().any(|s| !s.plot.geometry().is_empty()) {
+                camera.studio.lighting_map(tools, root, sources);
+            }
+            let used = plot::show(ui, tools, sides, camera, height);
             #[cfg(feature = "audio-output")]
             self.audio.sync(camera);
             used
         };
-        if self.collapsed && used > 0. {
-            return true;
+        file_details(tools, pair);
+        tools.vertical(|ui| {
+            if !pair.unavailable() {
+                ui.strong(format!(
+                    "{} changed bytes · {} fields",
+                    pair.changed_bytes,
+                    pair.keys.len()
+                ))
+                .on_hover_text(
+                    "Bytes at differing offsets, including any extra bytes on either side",
+                );
+            }
+            ui.menu_button("Details",|ui|{
+                ui.set_max_width(265.);
+                ui.checkbox(&mut self.collapsed,"Hide property table");
+                ui.label("Tab moves between controls. Enter or Space activates the focused control.");
+                ui.label("In Hex, use F7 and F8 to jump between changes.");
+                ui.separator();
+                for (index,asset) in sides.iter().enumerate() {
+                    ui.strong(["Before","After"][index]);
+                    ui.label(sources[index].revision());
+                    if !matches!(sources[index],Source::Absent) {
+                        ui.label(asset.describe());
+                    }
+                }
+                ui.separator();
+                if ui.button("Copy property comparison as JSON").on_hover_text("Includes all displayed metadata and values, which may contain sensitive information").clicked() {
+                    if let Ok(json)=serde_json::to_string_pretty(&[&sides[0].fields,&sides[1].fields]) {
+                        ui.ctx().copy_text(json);
+                    }
+                    ui.close_menu();
+                }
+            });
+        });
+        if used > 0. {
+            ui.separator();
+            if ui
+                .choice(
+                    !self.collapsed,
+                    format!("Properties · {} fields", pair.keys.len()),
+                )
+                .clicked()
+            {
+                self.collapsed = !self.collapsed;
+            }
+            if self.collapsed {
+                return true;
+            }
+        } else {
+            chrome::heading(ui, "Properties");
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .desired_width(125.)
-                    .hint_text("Find property"),
-            );
+        chrome::bar(ui, |ui| {
+            let search = ui
+                .add(
+                    chrome::field(&mut self.query)
+                        .id_salt("property-search")
+                        .desired_width(ui.available_width().min(145.))
+                        .hint_text("Find property"),
+                )
+                .named("Find property or value")
+                .on_hover_text("Filter property names and values");
+            if !self.query.is_empty() && ui.button("Clear search").clicked() {
+                self.query.clear();
+                search.request_focus();
+            }
             ui.checkbox(&mut self.changed, "Changes only");
+            if pair.keys.iter().any(|k| k.starts_with("Resource · ")) {
+                ui.switch(&mut self.resources_only, "Unavailable resources")
+                    .on_hover_text(
+                        "Show missing, blocked and oversized dependencies on either side",
+                    );
+            }
             if pair.keys.iter().any(|s| s.starts_with("Endpoint · ")) {
                 ui.menu_button("Endpoints", |ui| {
                     ScrollArea::vertical().max_height(200.).show(ui, |ui| {
@@ -917,6 +1446,24 @@ impl Inspector {
                 });
             }
             if pair.keys.iter().any(|s| s.starts_with("Translation · ")) {
+                if pair.keys.iter().any(|k| k.starts_with("Language · ")) {
+                    chrome::combo(ui, "catalog language")
+                        .selected_text(if self.language.is_empty() {
+                            "All languages"
+                        } else {
+                            &self.language
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.language, String::new(), "All languages");
+                            for lang in pair
+                                .keys
+                                .iter()
+                                .filter_map(|k| k.strip_prefix("Language · "))
+                            {
+                                ui.selectable_value(&mut self.language, lang.to_owned(), lang);
+                            }
+                        });
+                }
                 let choices = [
                     "All properties",
                     "Translations",
@@ -926,7 +1473,7 @@ impl Inspector {
                     "Untranslated",
                     "Source",
                 ];
-                egui::ComboBox::from_id_salt("translation filter")
+                chrome::combo(ui, "translation filter")
                     .selected_text(choices[self.translation_filter])
                     .show_ui(ui, |ui| {
                         for (i, name) in choices.iter().enumerate() {
@@ -955,7 +1502,7 @@ impl Inspector {
                 })
                 .collect::<BTreeSet<_>>();
             if !self.branch.is_empty() || !branches.is_empty() {
-                egui::ComboBox::from_id_salt("tree path")
+                chrome::combo(ui, "tree path")
                     .selected_text(if self.branch.is_empty() {
                         "All paths"
                     } else {
@@ -977,7 +1524,18 @@ impl Inspector {
             .keys
             .iter()
             .filter(|k| {
-                !(self.ignore_execution && k.ends_with("/execution_count"))
+                (!self.resources_only
+                    || k.starts_with("Resource · ")
+                        && sides.iter().any(|s| {
+                            s.fields.get(*k).is_some_and(|v| {
+                                v.starts_with("Missing") || v.starts_with("Blocked")
+                            })
+                        }))
+                    && (self.language.is_empty()
+                        || k.split_once(" · ")
+                            .and_then(|(_, s)| s.split_once('/'))
+                            .is_some_and(|(lang, _)| lang == self.language))
+                    && !(self.ignore_execution && k.ends_with("/execution_count"))
                     && k.starts_with(
                         [
                             "",
@@ -1003,19 +1561,56 @@ impl Inspector {
             ui.weak(if self.changed {
                 "No matching property changes."
             } else {
-                "No matching properties. Clear the filter or try Hex."
+                "No matching properties."
             });
+            if self.changed
+                || self.resources_only
+                || !self.query.is_empty()
+                || !self.language.is_empty()
+                || self.translation_filter != 0
+                || !self.branch.is_empty()
+                || self.ignore_execution
+            {
+                if ui.button("Reset property filters").clicked() {
+                    self.query.clear();
+                    self.branch.clear();
+                    self.language.clear();
+                    self.translation_filter = 0;
+                    self.ignore_execution = false;
+                    self.resources_only = false;
+                    self.changed = false;
+                }
+            } else {
+                ui.weak("Try Hex to inspect the original data.");
+            }
             return true;
         }
-        ui.columns(3, |cols| {
-            for (col, title) in cols.iter_mut().zip(["Property", "Before", "After"]) {
-                col.strong(title);
-            }
-        });
+        let narrow = ui.available_width() < 460.;
+        if !narrow {
+            ui.columns(3, |cols| {
+                for (col, title) in cols.iter_mut().zip(["Property", "Before", "After"]) {
+                    col.strong(title);
+                }
+            });
+        }
+        let cell_height = ui
+            .text_style_height(&egui::TextStyle::Button)
+            .ceil()
+            .max(ui.spacing().interact_size.y)
+            + 2.;
+        let row_height = if narrow {
+            3. * cell_height + 2. * ui.spacing().item_spacing.y
+        } else {
+            cell_height
+        };
+        let gap = ui.spacing().item_spacing.y;
+        let rows = ((height - used - 40.) / (row_height + gap))
+            .floor()
+            .max(if narrow { 2. } else { 3. });
         ScrollArea::vertical()
-            .id_salt("properties")
-            .max_height((height - used - 40.).max(60.))
-            .show_rows(ui, 20., keys.len(), |ui, range| {
+            .id_salt(("properties", narrow))
+            .max_height(rows * (row_height + gap) - gap)
+            .show_rows(ui, row_height, keys.len(), |ui, range| {
                 for row in range {
                     let key = keys[row];
                     let [a, b] = sides
@@ -1032,40 +1627,94 @@ impl Inspector {
                         _ if a != b => "≠ ",
                         _ => "",
                     };
-                    ui.columns(3, |cols| {
-                        let title = format!("{mark}{key}");
-                        for (i, (col, v)) in cols
-                            .iter_mut()
-                            .zip([title.as_str(), a.unwrap_or("—"), b.unwrap_or("—")])
-                            .enumerate()
-                        {
-                            let copy = if i == 0 { key.as_str() } else { v };
-                            let response = col
-                                .add(egui::Label::new(v).truncate().sense(egui::Sense::click()))
-                                .on_hover_text(
-                                    if i > 0 && key.starts_with("$/") && [a, b][i - 1].is_some() {
-                                        format!("{} · {v}\nClick to copy", json_kind(v))
-                                    } else {
-                                        format!("{v}\nClick to copy")
-                                    },
-                                );
-                            if response.clicked() {
-                                col.ctx().copy_text(copy.to_owned())
+                    let title = format!("{mark}{key}");
+                    let draw = |col: &mut Ui, i: usize| {
+                        let v = [title.as_str(), a.unwrap_or("—"), b.unwrap_or("—")][i];
+                        let label = if narrow && i != 0 {
+                            format!("{}  {v}", ["", "Before", "After"][i])
+                        } else {
+                            v.to_owned()
+                        };
+                        let copy = if i == 0 { key.as_str() } else { v };
+                        let text = if i == 0 {
+                            RichText::new(&label).strong()
+                        } else {
+                            RichText::new(&label)
+                        };
+                        let surface = col.visuals().panel_fill;
+                        let tone = if i == 2 && a != b {
+                            interface::accent(col)
+                        } else {
+                            col.visuals().text_color()
+                        };
+                        let intensity = if i == 0 || (i == 2 && a != b) {
+                            0.12
+                        } else {
+                            0.04
+                        };
+                        let response = col
+                            .add(
+                                egui::Button::new(text)
+                                    .truncate()
+                                    .frame(true)
+                                    .fill(surface.lerp_to_gamma(tone, intensity))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        surface.lerp_to_gamma(tone, 0.2),
+                                    ))
+                                    .min_size(egui::vec2(col.available_width(), cell_height)),
+                            )
+                            .on_hover_text(
+                                if i > 0 && key.starts_with("$/") && [a, b][i - 1].is_some() {
+                                    format!("{} · {v}\nClick to copy", json_kind(v))
+                                } else {
+                                    format!("{v}\nClick to copy")
+                                },
+                            );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Copy {} {key} {v}", ["property", "before", "after"][i]),
+                            )
+                        });
+                        if response.has_focus() || response.hovered() {
+                            col.painter().rect_stroke(
+                                response.rect,
+                                2.,
+                                (1., interface::accent(col)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if response.clicked() {
+                            col.ctx().copy_text(copy.to_owned())
+                        }
+                        if i == 0 {
+                            response.context_menu(|ui| {
+                                if ui.button("Copy key").clicked() {
+                                    ui.ctx().copy_text(
+                                        key.rsplit('/').next().unwrap_or(key).to_owned(),
+                                    );
+                                    ui.close_menu();
+                                }
+                                if ui.button("Copy path").clicked() {
+                                    ui.ctx().copy_text(key.clone());
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                    };
+                    ui.push_id(key, |ui| {
+                        if narrow {
+                            for i in 0..3 {
+                                draw(ui, i)
                             }
-                            if i == 0 {
-                                response.context_menu(|ui| {
-                                    if ui.button("Copy key").clicked() {
-                                        ui.ctx().copy_text(
-                                            key.rsplit('/').next().unwrap_or(key).to_owned(),
-                                        );
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Copy path").clicked() {
-                                        ui.ctx().copy_text(key.clone());
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
+                        } else {
+                            ui.columns(3, |cols| {
+                                for (i, col) in cols.iter_mut().enumerate() {
+                                    draw(col, i)
+                                }
+                            })
                         }
                     });
                 }

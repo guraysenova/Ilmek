@@ -4,7 +4,7 @@ version=${ILMEK_VERSION:-$(awk -F '"' '/^version = / {print $2; exit}' Cargo.tom
 app="dist/Ilmek.app"
 mkdir -p "$app/Contents/MacOS"
 mkdir -p "$app/Contents/Resources"
-cp LICENSE vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$app/Contents/Resources/"
+cp LICENSE VIEWER-NOTICES.md vendor/eframe/LICENSE-APACHE vendor/eframe/LOCAL-CHANGES.md "$app/Contents/Resources/"
 cp assets/ilmek.icns "$app/Contents/Resources/ilmek.icns"
 cp "${1:-target/release/ilmek}" "$app/Contents/MacOS/ilmek"
 cat > "$app/Contents/Info.plist" <<PLIST

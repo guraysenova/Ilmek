@@ -19,6 +19,9 @@ pub(super) fn compare(sides: &mut [Asset; 2]) {
         return;
     }
     let mut summary = Fields::new();
+    if let (plot::Plot::Document(x), plot::Plot::Document(y)) = (&a.plot, &b.plot) {
+        document::compare(x, y, &mut summary);
+    }
     for prefix in ["$/", "Paragraph · ", "Node · "] {
         let before = unique(&a.fields, prefix);
         let after = unique(&b.fields, prefix);
@@ -32,8 +35,9 @@ pub(super) fn compare(sides: &mut [Asset; 2]) {
     }
     for (i, f) in [&a.fields, &b.fields].into_iter().enumerate() {
         for (prefix, category) in [
-            ("Paragraph · ", "paragraphs"),
             ("Layer order · ", "layers"),
+            ("Named mesh · ", "named meshes"),
+            ("3MF part · ", "3MF parts"),
             ("Entry · word/media/", "document images"),
             ("Entry · ppt/media/", "slide images"),
             ("Entry · ppt/slides/slide", "slides"),
@@ -67,6 +71,20 @@ pub(super) fn compare(sides: &mut [Asset; 2]) {
                 },
             );
         }
+    }
+    let level = |s: &Asset| {
+        s.fields
+            .get("Integrated loudness estimate")?
+            .strip_suffix(" LUFS")?
+            .parse::<f64>()
+            .ok()
+    };
+    if let (Some(x), Some(y)) = (level(a), level(b)) {
+        field(
+            &mut summary,
+            "Loudness change",
+            &format!("{:+.2} LU", y - x),
+        );
     }
     for key in ["PDF pages", "Bytes"] {
         if let (Some(left), Some(right)) = (
@@ -105,9 +123,16 @@ fn semantic_schema() {
         pair[i].plot =
             plot::Plot::Table(data::table(text.as_bytes(), b',', &mut pair[i].fields).unwrap());
         field(&mut pair[i].fields, ["$/before", "$/after"][i], "unique");
+        field(
+            &mut pair[i].fields,
+            ["Named mesh · Old · 1", "Named mesh · New · 1"][i],
+            "Mesh",
+        );
         field(&mut pair[i].fields, "PDF pages", ["2", "4"][i]);
     }
     compare(&mut pair);
+    assert_eq!(pair[1].fields["Added named meshes"], "1");
+    assert_eq!(pair[1].fields["Removed named meshes"], "1");
     assert_eq!(pair[1].fields["Schema · x"], "Removed column");
     assert_eq!(pair[1].fields["Schema · z"], "Added column");
     assert_eq!(pair[1].fields["Moved · $/before"], "$/after");

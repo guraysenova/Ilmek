@@ -38,6 +38,7 @@ fn change_label(code: &str, staged: bool) -> &'static str {
         Some(b'?') => "New",
         Some(b'D') => "Deleted",
         Some(b'A') => "Added",
+        Some(b'T') => "Type changed",
         _ => "Edited",
     }
 }
@@ -62,8 +63,17 @@ fn sources(file: &str, status: u8, staged: bool, new: bool, conflict: bool) -> [
     [before, after]
 }
 pub(crate) fn patch(p: &Path, file: &str, staged: bool, new: bool) -> Result<String, String> {
+    preview_patch(p, file, staged, new, &|| false)
+}
+fn preview_patch(
+    p: &Path,
+    file: &str,
+    staged: bool,
+    new: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
     if new {
-        let path = p.join(file);
+        let path = review::Source::checked_path(p, file)?;
         if path.is_symlink() || !path.is_file() {
             return Ok("No regular file to preview.".into());
         }
@@ -71,7 +81,7 @@ pub(crate) fn patch(p: &Path, file: &str, staged: bool, new: bool) -> Result<Str
             return Ok("Large file · no inline diff.".into());
         }
     }
-    let mut cmd = git(p);
+    let mut cmd = review::preview_git(p);
     cmd.args([
         "--literal-pathspecs",
         "diff",
@@ -94,23 +104,19 @@ pub(crate) fn patch(p: &Path, file: &str, staged: bool, new: bool) -> Result<Str
     } else {
         cmd.args(["--", file]);
     }
-    let o = cmd.output().map_err(|e| e.to_string())?;
+    let o = review::collect_patch(&mut cmd, cancelled)?;
     if !(o.status.success() || new && o.status.code() == Some(1)) {
-        return Err(String::from_utf8_lossy(&o.stderr).into_owned());
+        return Err("Patch unavailable locally.".into());
     }
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
-fn staging(p: &Path, unstage: bool, file: Option<&str>) -> Vec<String> {
-    let mut args = if !unstage {
-        vec!["git", "add", "-A"]
-    } else if git(p)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        vec!["git", "restore", "--staged"]
+fn staging(unstage: bool, file: Option<&str>) -> Vec<String> {
+    // Path-limited reset restores only the index. Git uses the empty tree
+    // on an unborn branch, avoiding a synchronous HEAD probe in the UI.
+    let mut args = if unstage {
+        vec!["git", "reset", "-q"]
     } else {
-        vec!["git", "rm", "--cached", "-r", "--ignore-unmatch"]
+        vec!["git", "add", "-A"]
     };
     args.extend(["--", file.unwrap_or(".")]);
     args.into_iter().map(String::from).collect()
@@ -136,6 +142,82 @@ fn commit(title: &str, body: &str, push: bool) -> Vec<Vec<String>> {
         steps.push(vec!["git".into(), "push".into()])
     }
     steps
+}
+pub(crate) enum FileReview {
+    Applied(String),
+    Conflict(Box<desk::Conflict>),
+    Draft(String),
+}
+pub(crate) enum FileWork {
+    Apply(Box<review::Preview>, String, bool, review::LineAction),
+    Resolve(String),
+    Draft,
+}
+impl FileWork {
+    fn run(self, p: &Path) -> Result<FileReview, String> {
+        checkout(p)?;
+        match self {
+            Self::Apply(view, file, new, action) => {
+                view.apply(p, &file, new, action)?;
+                Ok(FileReview::Applied(format!("{action:?} · {file}")))
+            }
+            Self::Resolve(file) => {
+                desk::load_conflict(p, &file).map(|c| FileReview::Conflict(Box::new(c)))
+            }
+            Self::Draft => {
+                let mut cmd = review::preview_git(p);
+                cmd.args([
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                ]);
+                let out = review::collect_patch(&mut cmd, &|| false)?;
+                if !out.status.success() {
+                    return Err("Could not read the staged patch.".into());
+                }
+                Ok(FileReview::Draft(
+                    String::from_utf8_lossy(&out.stdout)
+                        .chars()
+                        .take(24000)
+                        .collect(),
+                ))
+            }
+        }
+    }
+}
+impl Dashboard {
+    pub(crate) fn file_work(&mut self, path: PathBuf, work: FileWork) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.error.clear();
+        self.status = match &work {
+            FileWork::Apply(..) => "Applying selected lines…",
+            FileWork::Resolve(_) => "Loading conflict…",
+            FileWork::Draft => "Reading staged changes…",
+        }
+        .into();
+        self.rx = Some(rx);
+        thread::spawn(move || {
+            tools::pool(
+                vec![(path, work)],
+                1,
+                |(p, _)| p.clone(),
+                |(p, work)| {
+                    let refresh = matches!(&work, FileWork::Apply(..));
+                    let result = work.run(&p);
+                    if refresh {
+                        let _ = tx.send(Event::Status(p.clone(), inspect(&p, false)));
+                        let _ = tx.send(Event::Files(p.clone(), desk::changes(&p)));
+                    }
+                    let _ = tx.send(Event::FileReview(p, result));
+                },
+            )
+        });
+    }
 }
 impl Dashboard {
     pub fn init_pane(&mut self, p: &Path) {
@@ -221,7 +303,8 @@ impl Dashboard {
         }
         let mut job = None;
         let mut resolve = None;
-        let mut line_result = None;
+        let mut line_action = None;
+        let mut draft = false;
         let locked = self.desk.files.iter().any(|(c, _)| conflicted(c));
         let count = |staged| {
             self.desk
@@ -254,7 +337,14 @@ impl Dashboard {
             pane.text = None;
         }
         let total = ui.available_width();
-        let h = (ui.ctx().screen_rect().height() - 255.).clamp(370., 1200.);
+        // The workbench header can wrap. Leave one row for the actions toggle
+        // below the split, and let the page scroll on very short windows.
+        let spacing = ui.spacing();
+        let footer = spacing
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Button) + 2. * spacing.button_padding.y);
+        let h = (ui.available_height() - footer - spacing.item_spacing.y).max(370.);
         let left = if pane.width == 0. {
             total * 0.34
         } else {
@@ -266,6 +356,8 @@ impl Dashboard {
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(egui::vec2(left, h), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left);
+                review::chrome::configure(ui);
+                let controls_top = ui.cursor().top();
                 ui.add(
                     TextEdit::singleline(&mut self.nav.file_filter)
                         .desired_width(f32::INFINITY)
@@ -323,7 +415,28 @@ impl Dashboard {
                             }
                         }
                     }
-                    if let Some(key) = pane.gallery.grid(ui, entries, 105.) {
+                    let mut action = None;
+                    let selected = pane.gallery.interactive(ui, entries, 105., |ui, key| {
+                        let (code, file) = &self.desk.files[key / 2];
+                        let group = key % 2 == 1;
+                        let caption = if conflicted(code) {
+                            "Resolve"
+                        } else if group {
+                            "Unstage"
+                        } else {
+                            "Stage"
+                        };
+                        if ui.button(caption).on_hover_text(file).clicked() {
+                            if conflicted(code) {
+                                resolve = Some(file.clone());
+                            } else {
+                                job = Some(vec![staging(group, Some(file))]);
+                                action = Some(key ^ 1);
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    if let Some(key) = action.or(selected) {
                         pane.file = self.desk.files[key / 2].1.clone();
                         pane.staged = key % 2 == 1;
                         pane.text = None;
@@ -332,7 +445,7 @@ impl Dashboard {
                 ScrollArea::vertical()
                     .id_salt("index")
                     .auto_shrink([false, false])
-                    .max_height(h - 230. - if pane.gallery.enabled() { 110. } else { 0. })
+                    .max_height((h - (ui.cursor().top() - controls_top) - 215.).max(112.))
                     .show(ui, |ui| {
                         for (group, n) in [(false, working), (true, staged)] {
                             if n == 0 {
@@ -351,15 +464,14 @@ impl Dashboard {
                                                 "Unstage all"
                                             } else {
                                                 "Stage all"
-                                            })
-                                            .small(),
+                                            }),
                                         )
                                         .on_hover_text(
                                             "Applies to every file including filtered rows",
                                         )
                                         .clicked()
                                     {
-                                        job = Some(vec![staging(&p, group, None)])
+                                        job = Some(vec![staging(group, None)])
                                     }
                                 });
                             });
@@ -375,8 +487,13 @@ impl Dashboard {
                                 let selected = pane.file == *file && pane.staged == group;
                                 ui.push_id((file, group), |ui| {
                                     egui::Frame::new()
-                                        .inner_margin(4)
-                                        .corner_radius(5.)
+                                        .inner_margin(6)
+                                        .corner_radius(7.)
+                                        .stroke(if selected {
+                                            egui::Stroke::new(1.5_f32, green)
+                                        } else {
+                                            ui.visuals().widgets.noninteractive.bg_stroke
+                                        })
                                         .fill(if selected {
                                             ui.visuals().selection.bg_fill
                                         } else {
@@ -395,7 +512,7 @@ impl Dashboard {
                                                     } else {
                                                         "Stage"
                                                     };
-                                                    let clicked = ui.small_button(action).clicked();
+                                                    let clicked = ui.button(action).clicked();
                                                     let width = ui.available_width();
                                                     let area = ui
                                                         .allocate_ui_with_layout(
@@ -457,7 +574,6 @@ impl Dashboard {
                                                             resolve = Some(file.clone())
                                                         } else {
                                                             job = Some(vec![staging(
-                                                                &p,
                                                                 group,
                                                                 Some(file),
                                                             )]);
@@ -483,19 +599,7 @@ impl Dashboard {
                             .on_hover_text("Review the staged diff before asking your model")
                             .clicked()
                     {
-                        match output(
-                            &p,
-                            &[
-                                "diff",
-                                "--cached",
-                                "--no-ext-diff",
-                                "--no-textconv",
-                                "--no-color",
-                            ],
-                        ) {
-                            Ok(text) => self.assistant.prepare(&p, true, text),
-                            Err(e) => self.error = e,
-                        }
+                        draft = true;
                     }
                 });
                 let edited = ui
@@ -560,6 +664,7 @@ impl Dashboard {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(remaining);
+                    review::chrome::configure(ui);
                     let new = self
                         .desk
                         .files
@@ -580,18 +685,19 @@ impl Dashboard {
                         .find(|(_, f)| f == &selected)
                         .map(|(c, _)| c.as_bytes()[usize::from(!staged)])
                         .unwrap_or_default();
-                    let Some(view) =
-                        pane.text
-                            .get_or_insert_with(Default::default)
-                            .get(ui, move || {
-                                let file = &selected;
-                                Ok(review::Preview::new(
-                                    patch(&path, file, staged, new).unwrap_or_else(|e| e),
-                                    new,
-                                    sources(file, status, staged, new, conflict),
-                                ))
-                            })
-                    else {
+                    let Some(view) = pane.text.get_or_insert_with(Default::default).request(
+                        ui,
+                        false,
+                        move |cancelled| {
+                            let file = &selected;
+                            Ok(review::Preview::new(
+                                preview_patch(&path, file, staged, new, cancelled)
+                                    .unwrap_or_else(|e| e),
+                                new,
+                                sources(file, status, staged, new, conflict),
+                            ))
+                        },
+                    ) else {
                         return;
                     };
                     ui.horizontal_wrapped(|ui| {
@@ -600,24 +706,20 @@ impl Dashboard {
                                 .truncate(),
                         )
                         .on_hover_text(&pane.file);
-                        if self.settings.prefs.ai.enabled && ui.small_button("AI review").clicked()
-                        {
+                        if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
                             self.assistant.prepare(&p, false, view.text.clone());
                         }
                         if !pane.staged
                             && !new
                             && !locked
                             && view.text.contains("@@ ")
-                            && ui.small_button("Stage hunks").clicked()
+                            && ui.button("Stage hunks").clicked()
                         {
                             self.desk.diff = Some(desk::parse_diff(pane.file.clone(), &view.text))
                         }
                     });
                     if let Some(action) = view.actions(ui, pane.staged, locked, pane.mode) {
-                        line_result = Some(
-                            view.apply(&p, &pane.file, new, action)
-                                .map(|_| format!("{action:?} · {}", pane.file)),
-                        );
+                        line_action = Some((new, action));
                     }
                     let labels = if conflict {
                         ["Our version", "Working tree"]
@@ -632,24 +734,23 @@ impl Dashboard {
                 },
             );
         });
-        if let Some(result) = line_result {
-            pane.text = None;
-            self.desk.files = desk::changes(&p);
-            self.details.insert(p.clone(), inspect(&p, false));
-            match result {
-                Ok(message) => {
-                    self.status = message;
-                    self.error.clear();
-                }
-                Err(e) => self.error = e,
+        if let Some((new, action)) = line_action {
+            if self.rx.is_some() {
+                return;
+            }
+            let file = pane.file.clone();
+            if let Some(review::HistoryLoad::Ready(Ok(view))) = pane.text.take() {
+                self.file_work(p, FileWork::Apply(Box::new(view), file, new, action));
             }
             return;
         }
         if let Some(file) = resolve {
-            match desk::load_conflict(&p, &file) {
-                Ok(c) => self.desk.conflict = Some(c),
-                Err(e) => self.error = e,
-            }
+            self.file_work(p, FileWork::Resolve(file));
+            return;
+        }
+        if draft {
+            self.file_work(p, FileWork::Draft);
+            return;
         }
         if let Some(steps) = job {
             self.error.clear();
@@ -893,6 +994,57 @@ impl Dashboard {
 mod tests {
     use super::*;
     #[test]
+    fn changes_fills_workbench_and_keeps_actions_visible() {
+        for (width, height, inset, theme) in [
+            (740., 760., 70., egui::Visuals::light()),
+            (1440., 900., 44., egui::Visuals::dark()),
+            (1600., 1700., 90., egui::Visuals::light()),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(theme);
+            let mut app = Dashboard::default();
+            app.desk.page = "Changes".into();
+            app.desk.paths.push("/sample/project".into());
+            app.desk.files = vec![(" M".into(), "sample.txt".into())];
+            app.pane.file = "sample.txt".into();
+            app.pane.text = Some(review::HistoryLoad::Ready(Ok(review::Preview::new(
+                "sample".into(),
+                false,
+                [review::Source::Absent, review::Source::Absent],
+            ))));
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(inset);
+                        app.desk_ui(ui);
+                    });
+                },
+            );
+            let footer = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "More Git actions & workflows" => {
+                        Some(t.pos.y + t.galley.size().y)
+                    }
+                    _ => None,
+                })
+                .expect("visible actions toggle");
+            assert!(
+                (0.0..32.).contains(&(height - footer)),
+                "{width} × {height}, footer at {footer}"
+            );
+        }
+    }
+
+    #[test]
     fn staged_rows_keep_actions_aligned() {
         for (width, theme) in [
             (550., egui::Visuals::light()),
@@ -1066,10 +1218,10 @@ mod tests {
         let file = "notes [1].txt";
         fs::write(p.join(file), "one\n").unwrap();
         assert!(patch(&p, file, false, true).unwrap().contains("+one"));
-        run(staging(&p, false, Some(file)));
-        run(staging(&p, true, Some(file)));
+        run(staging(false, Some(file)));
+        run(staging(true, Some(file)));
         assert_eq!(desk::changes(&p)[0].0, "??");
-        run(staging(&p, false, None));
+        run(staging(false, None));
         fs::write(p.join(file), "two\n").unwrap();
         let code = &desk::changes(&p)[0].0;
         assert!(includes(code, true) && includes(code, false));
@@ -1080,8 +1232,8 @@ mod tests {
         }
         assert_eq!(output(&p, &["show", "@{u}:notes [1].txt"]).unwrap(), "one");
         assert_eq!(desk::changes(&p)[0].0, " M");
-        run(staging(&p, false, Some(file)));
-        run(staging(&p, true, None));
+        run(staging(false, Some(file)));
+        run(staging(true, None));
         assert_eq!(desk::changes(&p)[0].0, " M");
         output(&root, &["clone", "remote.git", "writer"]).unwrap();
         let writer = root.join("writer");
@@ -1116,6 +1268,17 @@ mod tests {
         assert!(desk::execute_step(&p, &pull_command()).is_err());
         assert_eq!(output(&p, &["rev-parse", "HEAD"]).unwrap(), local);
         fs::remove_dir_all(root).unwrap()
+    }
+    #[test]
+    fn cancelled_patch_and_unsafe_untracked_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            preview_patch(root, "example", false, false, &|| true).unwrap_err(),
+            "Cancelled"
+        );
+        assert!(patch(root, "../outside", false, true).is_err());
+        assert!(patch(root, ".git/config", false, true).is_err());
     }
     #[test]
     fn conflicts_are_not_staged() {

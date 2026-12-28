@@ -54,6 +54,7 @@ impl Dashboard {
             self.desk.action.clear();
             self.desk.search.clear();
             self.extra.source.clear();
+            self.extra.jump = None;
             if self.desk.paths.len() == 1 && self.desk.page == "Changes" {
                 self.desk.files = changes(&self.desk.paths[0])
             }
@@ -152,6 +153,25 @@ impl Dashboard {
         }
     }
     pub(super) fn workbench(&mut self, ui: &mut Ui) {
+        if let Some(action) = review::RevisionAction::take(ui, &self.desk.paths[0]) {
+            match action {
+                review::RevisionAction::Open(hash) => {
+                    self.workbench_page("History".into());
+                    self.extra.jump = Some((self.desk.paths[0].clone(), hash));
+                }
+                review::RevisionAction::Restore { hash, path } => {
+                    self.workbench_page("Recovery".into());
+                    self.pane.extra = true;
+                    self.desk.action = "git restore --source {Revision} -- {File}".into();
+                    self.desk.values.insert("File".into(), path);
+                    self.desk.values.insert("Revision".into(), hash);
+                }
+            }
+        }
+        if self.desk.page == "History" && self.extra.expanded && self.desk.pending.is_empty() {
+            self.scroll_page(ui);
+            return;
+        }
         let narrow = ui.available_width() < 925.;
         ui.add_enabled_ui(self.rx.is_none(), |ui| {
             let p = self.desk.paths[0].clone();

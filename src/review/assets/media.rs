@@ -27,7 +27,14 @@ fn variable(input: &mut &[u8]) -> Option<usize> {
     }
     None
 }
-pub(super) fn midi(mut data: &[u8], fields: &mut Fields) -> Option<Plot> {
+pub(super) fn midi(data: &[u8], fields: &mut Fields) -> Option<Plot> {
+    parse_midi(data, fields, |_, _| {})
+}
+fn parse_midi(
+    mut data: &[u8],
+    fields: &mut Fields,
+    mut tempo: impl FnMut(usize, u64),
+) -> Option<Plot> {
     if take(&mut data, 4)? != b"MThd" || read(&mut data, 4)? != 6 {
         return None;
     }
@@ -86,6 +93,7 @@ pub(super) fn midi(mut data: &[u8], fields: &mut Fields) -> Option<Plot> {
                     0x51 if n == 3 => {
                         let micros = uint(value)?;
                         if micros > 0 {
+                            tempo(tick, micros);
                             field(
                                 fields,
                                 &format!("{key} · Tempo"),
@@ -198,7 +206,7 @@ pub(super) fn mp4(data: &[u8], fields: &mut Fields) -> Option<()> {
                 b"mvhd" | b"mdhd" => {
                     let v = *b.first()?;
                     let start = if v == 1 { 20 } else { 12 };
-                    let scale = uint(b.get(start..start + 4)?)?;
+                    let scale = uint(b.get(start..)?.get(..4)?)?;
                     let ticks = uint(b.get(start + 4..start + if v == 1 { 12 } else { 8 })?)?;
                     if scale != 0 {
                         let seconds = ticks as f64 / scale as f64;
@@ -296,7 +304,7 @@ fn note(row: &csv::StringRecord) -> Option<[usize; 6]> {
     Some(values)
 }
 impl Roll {
-    pub(super) fn show(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+    pub(super) fn show(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
         ui.collapsing("Piano roll",|ui|{
             let mut max_tick=1usize;
             let mut tracks=BTreeSet::new();
@@ -312,8 +320,8 @@ impl Roll {
                 }).collect::<Vec<_>>()
             });
             if tracks.is_empty(){ui.weak("No completed MIDI notes.");return}
-            ui.horizontal_wrapped(|ui|{
-                egui::ComboBox::from_id_salt("midi-track").selected_text(self.track.map_or("All tracks".into(),|n|format!("Track {n}"))).show_ui(ui,|ui|{
+            chrome::heading(tools,"Piano roll");tools.horizontal_wrapped(|ui|{
+                chrome::combo(ui, "midi-track").selected_text(self.track.map_or("All tracks".into(),|n|format!("Track {n}"))).show_ui(ui,|ui|{
                     ui.selectable_value(&mut self.track,None,"All tracks");
                     for n in tracks {ui.selectable_value(&mut self.track,Some(n),format!("Track {n}"));}
                 });
@@ -479,7 +487,7 @@ pub(super) fn video(data: &[u8], fields: &mut Fields) -> Option<Plot> {
             return None;
         }
         let mut frames = vec![];
-        let mut budget = 32 * 1024 * 1024;
+        let mut budget = settings::current().frame_limit();
         let mut group = 0;
         let mut encoded = 0usize;
         'chunks: for i in 0..word(offsets, 4)?.min(240) {
@@ -587,4 +595,515 @@ fn local_jpeg_samples() {
     assert_eq!(f["HDR transfer"], "PQ");
     bytes[4] = 0;
     assert!(video(&bytes, &mut f).is_none());
+}
+
+// EBML master elements are traversed only along the track directory path.
+fn element<'a>(rest: &mut &'a [u8]) -> Option<(u64, &'a [u8])> {
+    fn vint(bytes: &mut &[u8], id: bool) -> Option<u64> {
+        let n = bytes.first()?.leading_zeros() as usize + 1;
+        if n > if id { 4 } else { 8 } {
+            return None;
+        }
+        let mut value = 0;
+        for &b in bytes.get(..n)? {
+            value = (value << 8) | u64::from(b)
+        }
+        *bytes = &bytes[n..];
+        if id {
+            return Some(value);
+        }
+        let mask = (1u64 << (n * 7)) - 1;
+        Some(if value & mask == mask {
+            bytes.len() as u64
+        } else {
+            value & mask
+        })
+    }
+    let id = vint(rest, true)?;
+    let n = usize::try_from(vint(rest, false)?).ok()?;
+    let data = rest.get(..n)?;
+    *rest = &rest[n..];
+    Some((id, data))
+}
+pub(super) fn tracks(mut d: &[u8], f: &mut Fields) -> Option<()> {
+    let (0x1a45dfa3, mut header) = element(&mut d)? else {
+        return None;
+    };
+    if header.len() > 65536 {
+        return None;
+    }
+    while !header.is_empty() {
+        let (id, value) = element(&mut header)?;
+        if id == 0x4282 {
+            field(f, "Container", std::str::from_utf8(value).ok()?);
+        }
+    }
+    for _ in 0..32 {
+        let (id, mut segment) = element(&mut d)?;
+        if id != 0x18538067 {
+            continue;
+        }
+        for _ in 0..512 {
+            let (id, mut directory) = element(&mut segment)?;
+            if id != 0x1654ae6b {
+                continue;
+            }
+            let mut n = 0;
+            for _ in 0..128 {
+                if directory.is_empty() {
+                    break;
+                }
+                let (id, mut track) = element(&mut directory)?;
+                if id != 0xae {
+                    continue;
+                }
+                n += 1;
+                for _ in 0..128 {
+                    if track.is_empty() {
+                        break;
+                    }
+                    let (key, value) = element(&mut track)?;
+                    let (label, s) = match key {
+                        0x83 => (
+                            "Type",
+                            match uint(value)? {
+                                1 => "Video",
+                                2 => "Audio",
+                                17 => "Subtitle",
+                                _ => "Other",
+                            },
+                        ),
+                        0x86 => ("Codec", std::str::from_utf8(value).ok()?),
+                        0x22b59c => ("Language", std::str::from_utf8(value).ok()?),
+                        0x536e => ("Name", std::str::from_utf8(value).ok()?),
+                        _ => continue,
+                    };
+                    field(f, &format!("Track {n:02} · {label}"), s);
+                }
+            }
+            field(f, "Tracks shown", &n.to_string());
+            return (n > 0).then_some(());
+        }
+    }
+    None
+}
+#[test]
+fn bounded_webm_track_directory() {
+    let d=b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\xff\x16\x54\xae\x6b\x8c\xae\x8a\x83\x81\x01\x86\x85V_VP9";
+    let mut f = Fields::new();
+    tracks(d, &mut f).unwrap();
+    assert_eq!(f["Track 01 · Codec"], "V_VP9");
+    assert!(tracks(&d[..d.len() - 1], &mut f).is_none());
+}
+
+// VP8 intra pictures use the same bitstream as lossy WebP. The only
+// container bytes supplied by the viewer are a RIFF header and alignment.
+fn vp8_still(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() > 4 * 1024 * 1024
+        || packet.first()? & 0x11 != 0x10
+        || packet.get(3..6)? != [0x9d, 1, 0x2a]
+    {
+        return None;
+    }
+    for offset in [6, 8] {
+        let size = u16::from_le_bytes(packet.get(offset..)?.get(..2)?.try_into().ok()?);
+        if !(1..=2048).contains(&size) {
+            return None;
+        }
+    }
+    let len = packet.len() as u32;
+    let mut webp = b"RIFF".to_vec();
+    webp.extend((12 + len + len % 2).to_le_bytes());
+    webp.extend(b"WEBPVP8 ");
+    webp.extend(len.to_le_bytes());
+    webp.extend(packet);
+    if len % 2 != 0 {
+        webp.push(0)
+    }
+    Some(webp)
+}
+
+// Matroska MJPEG or VP8, single-byte track numbers and unlaced SimpleBlocks.
+// Only the displayed frame prefix is retained. No external tracks or filters.
+pub(super) fn matroska(mut bytes: &[u8], fields: &mut Fields) -> Option<Plot> {
+    let (0x1a45dfa3, _) = element(&mut bytes)? else {
+        return None;
+    };
+    let (0x18538067, mut segment) = element(&mut bytes)? else {
+        return None;
+    };
+    let mut selected = None;
+    let mut period = None;
+    let mut vp8 = false;
+    let mut last_tick = None;
+    let mut scale = 1_000_000u64;
+    let mut samples = vec![];
+    let mut remaining = 16384usize;
+    'segment: for _ in 0..1024 {
+        if segment.is_empty() {
+            break;
+        }
+        let (id, mut body) = element(&mut segment)?;
+        match id {
+            0x1549a966 => {
+                for _ in 0..128 {
+                    if body.is_empty() {
+                        break;
+                    }
+                    let (key, value) = element(&mut body)?;
+                    if key == 0x2ad7b1 {
+                        scale = uint(value)?
+                    }
+                }
+            }
+            0x1654ae6b => {
+                for _ in 0..128 {
+                    if body.is_empty() {
+                        break;
+                    }
+                    let (0xae, mut track) = element(&mut body)? else {
+                        continue;
+                    };
+                    let (mut number, mut codec, mut duration, mut encoded) =
+                        (None, None, None, false);
+                    for _ in 0..128 {
+                        if track.is_empty() {
+                            break;
+                        }
+                        let (key, value) = element(&mut track)?;
+                        match key {
+                            0xd7 => number = Some(u8::try_from(uint(value)?).ok()?),
+                            0x86 => {
+                                codec = match value {
+                                    b"V_MJPEG" => Some(false),
+                                    b"V_VP8" => Some(true),
+                                    _ => None,
+                                }
+                            }
+                            0x23e383 => duration = Some(uint(value)? as f64 / 1e6),
+                            0x6d80 => encoded = true,
+                            _ => {}
+                        }
+                    }
+                    if codec.is_some()
+                        && !encoded
+                        && track.is_empty()
+                        && matches!(number, Some(1..=126))
+                    {
+                        vp8 = codec?;
+                        selected = number;
+                        period = duration;
+                        break;
+                    }
+                }
+                selected?;
+            }
+            0x1f43b675 => {
+                let track = selected?;
+                let mut base = None;
+                while !body.is_empty() {
+                    remaining = remaining.checked_sub(1)?;
+                    let (key, value) = element(&mut body)?;
+                    if key == 0xe7 {
+                        base = Some(i64::try_from(uint(value)?).ok()?);
+                    }
+                    if key != 0xa3 || *value.first()? != (track | 128) {
+                        continue;
+                    }
+                    let delta = i16::from_be_bytes(value.get(1..3)?.try_into().ok()?);
+                    if value.get(3)? & 6 != 0 {
+                        return None;
+                    }
+                    let t = base?.checked_add(i64::from(delta))?;
+                    last_tick = Some(t);
+                    if vp8 && (value[3] & 0x80 == 0 || value[3] & 8 != 0) {
+                        continue;
+                    }
+                    samples.push((t, value.get(4..)?));
+                    if samples.len() >= 241 {
+                        break 'segment;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut frames = vec![];
+    let mut budget = settings::current().frame_limit();
+    for (i, &(t, packet)) in samples.iter().take(240).enumerate() {
+        let ms = if let Some((next, _)) = samples.get(i + 1) {
+            next.checked_sub(t)? as f64 * scale as f64 / 1e6
+        } else if vp8 {
+            last_tick?.checked_sub(t)? as f64 * scale as f64 / 1e6 + period.unwrap_or(40.)
+        } else {
+            period.or_else(|| frames.last().map(|f: &animation::Frame| f.ms))?
+        };
+        let added = if vp8 {
+            avi::append_image(
+                &mut frames,
+                fields,
+                &vp8_still(packet)?,
+                ms,
+                &mut budget,
+                image::ImageFormat::WebP,
+            )?
+        } else {
+            avi::append(&mut frames, fields, packet, ms, &mut budget)?
+        };
+        if !added {
+            break;
+        }
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    field(
+        fields,
+        "Codec",
+        if vp8 {
+            "VP8 keyframes only"
+        } else {
+            "Motion JPEG"
+        },
+    );
+    field(
+        fields,
+        "Matroska preview",
+        if vp8 {
+            "Keyframes only · intervening frames held until the next keyframe"
+        } else {
+            "Sampled unlaced SimpleBlocks only"
+        },
+    );
+    Some(Plot::Animation(frames))
+}
+#[test]
+fn matroska_simple_blocks() {
+    fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let len = body.len() as u16 | 0x4000;
+        [id, &len.to_be_bytes(), body].concat()
+    }
+    let mut frame = std::io::Cursor::new(vec![]);
+    image::RgbImage::new(2, 2)
+        .write_to(&mut frame, image::ImageFormat::Jpeg)
+        .unwrap();
+    let mut block = vec![0x81, 0, 0, 0x80];
+    block.extend(frame.into_inner());
+    let track = [
+        el(&[0xd7], &[1]),
+        el(&[0x86], b"V_MJPEG"),
+        el(&[0x23, 0xe3, 0x83], &40000000u32.to_be_bytes()),
+    ]
+    .concat();
+    let mkv = |payload: &[u8]| {
+        let tracks = el(&[0x16, 0x54, 0xae, 0x6b], &el(&[0xae], &track));
+        let cluster = el(
+            &[0x1f, 0x43, 0xb6, 0x75],
+            &[el(&[0xe7], &[0]), el(&[0xa3], payload)].concat(),
+        );
+        [
+            el(&[0x1a, 0x45, 0xdf, 0xa3], &[]),
+            el(&[0x18, 0x53, 0x80, 0x67], &[tracks, cluster].concat()),
+        ]
+        .concat()
+    };
+    let Plot::Animation(frames) = matroska(&mkv(&block), &mut Fields::new()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(frames[0].ms, 40.);
+    block[3] |= 2;
+    assert!(matroska(&mkv(&block), &mut Fields::new()).is_none());
+}
+
+// Decode one contiguous Opus track. SimpleBlock timestamps are not used for A/V sync.
+#[cfg(feature = "audio-output")]
+pub(super) fn opus_track(mut data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let (0x1a45dfa3, _) = element(&mut data)? else {
+        return None;
+    };
+    let (0x18538067, mut segment) = element(&mut data)? else {
+        return None;
+    };
+    let mut chosen = None;
+    let mut budget = 32768usize;
+    for _ in 0..1024 {
+        if segment.is_empty() {
+            return chosen
+                .as_ref()
+                .and_then(|(_, s): &(u8, super::opus::Stream)| s.finish(None, false));
+        }
+        let (id, mut body) = element(&mut segment)?;
+        match id {
+            0x1654ae6b if chosen.is_none() => {
+                for _ in 0..128 {
+                    if body.is_empty() {
+                        break;
+                    }
+                    let (0xae, mut entry) = element(&mut body)? else {
+                        continue;
+                    };
+                    let (mut number, mut private, mut opus, mut audio, mut encoded) =
+                        (0, None, false, false, false);
+                    for _ in 0..128 {
+                        if entry.is_empty() {
+                            break;
+                        }
+                        let (key, v) = element(&mut entry)?;
+                        match key {
+                            0xd7 => number = uint(v)?,
+                            0x83 => audio = uint(v)? == 2,
+                            0x86 => opus = v == b"A_OPUS",
+                            0x63a2 => private = Some(v),
+                            0x6d80 => encoded = true,
+                            _ => {}
+                        }
+                    }
+                    if entry.is_empty() && audio && opus && !encoded && (1..=126).contains(&number)
+                    {
+                        chosen = Some((number as u8 | 0x80, super::opus::Stream::new(private?)?));
+                        break;
+                    }
+                }
+            }
+            0x1f43b675 => {
+                let (track, stream) = chosen.as_mut()?;
+                while !body.is_empty() {
+                    budget = budget.checked_sub(1)?;
+                    let (key, value) = element(&mut body)?;
+                    if key == 0xa0 {
+                        return None;
+                    }
+                    if key != 0xa3 || value.first()? != track {
+                        continue;
+                    }
+                    if value.get(3)? & 6 != 0 {
+                        return None;
+                    }
+                    if stream.append(value.get(4..)?)? {
+                        return stream.finish(None, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(all(test, feature = "audio-output"))]
+#[test]
+fn webm_audio_requires_unlaced_blocks() {
+    let mut d=b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff\x16\x54\xae\x6b\xa6\xae\xa4\xd7\x81\x01\x83\x81\x02\x86\x86A_OPUS\x63\xa2\x93OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0\x1f\x43\xb6\x75\x89\xa3\x87\x81\0\0\0\xf8\xff\xfe".to_vec();
+    assert_eq!(opus_track(&d).unwrap().0.len(), 44 + 960 * 2);
+    let flags = d.len() - 4;
+    d[flags] = 2;
+    assert!(opus_track(&d).is_none());
+}
+
+#[test]
+fn vp8_keyframe_container_and_limits() {
+    let mut packet = vec![0x30, 1, 0, 0x9d, 1, 0x2a, 1, 0, 1, 0, 0];
+    let wrapped = vp8_still(&packet).unwrap();
+    assert_eq!(wrapped.len(), 32);
+    assert_eq!(&wrapped[..16], b"RIFF\x18\0\0\0WEBPVP8 ");
+    assert_eq!(&wrapped[20..31], packet.as_slice());
+    packet[0] |= 1;
+    assert!(vp8_still(&packet).is_none());
+    packet[0] = 0x30;
+    packet[7] = 8;
+    assert!(vp8_still(&packet).is_none());
+}
+
+// Called only by the audio worker after an explicit playback request.
+// Translate stored notes to a neutral tone without opening banks or sending MIDI.
+#[cfg(feature = "audio-output")]
+pub(super) fn midi_wave(data: &[u8]) -> Option<Vec<u8>> {
+    const RATE: usize = 32000;
+    const LIMIT: usize = RATE * 60;
+    let mut fields = Fields::new();
+    let mut tempos = BTreeMap::from([(0usize, 500000u64)]);
+    let mut overflow = false;
+    let Plot::Table(table) = parse_midi(data, &mut fields, |tick, micros| {
+        if tempos.len() < 4096 {
+            tempos.insert(tick, micros);
+        } else {
+            overflow = true
+        }
+    })?
+    else {
+        return None;
+    };
+    if overflow || !matches!(fields.get("MIDI format")?.as_str(), "0" | "1") {
+        return None;
+    }
+    let division = fields.get("Ticks per quarter")?.parse::<u128>().ok()?;
+    let mut clock = BTreeMap::new();
+    let mut elapsed = 0u128;
+    let mut previous = 0;
+    let mut tempo = 0;
+    for (tick, next) in tempos {
+        elapsed += (tick - previous) as u128 * tempo;
+        clock.insert(tick, (elapsed, next));
+        previous = tick;
+        tempo = u128::from(next);
+    }
+    let sample = |tick: usize| -> Option<usize> {
+        let (&start, &(base, micros)) = clock.range(..=tick).next_back()?;
+        let time = base + (tick - start) as u128 * u128::from(micros);
+        Some((time * RATE as u128 / (division * 1_000_000)).min(LIMIT as u128) as usize)
+    };
+    let mut mix = Vec::<f32>::new();
+    let mut budget = LIMIT * 12;
+    for row in &table.rows {
+        let [_, _, tick, length, key, velocity] = note(row)?;
+        let start = sample(tick)?;
+        let end = sample(tick.checked_add(length)?)?;
+        if end <= start {
+            continue;
+        }
+        budget = budget.checked_sub(end - start)?;
+        if mix.len() < end {
+            mix.resize(end, 0.)
+        }
+        let step = std::f32::consts::TAU * 440. * ((key as f32 - 69.) / 12.).exp2() / RATE as f32;
+        let gain = velocity as f32 / 127.;
+        for (i, v) in mix[start..end].iter_mut().enumerate() {
+            let envelope = (i.min(end - start - i - 1) as f32 / 128.).min(1.);
+            *v += gain * envelope * (step * i as f32).sin();
+        }
+    }
+    let peak = mix.iter().fold(1f32, |p, s| p.max(s.abs()));
+    let bytes = mix
+        .into_iter()
+        .flat_map(|v| ((v * 12000. / peak) as i16).to_le_bytes())
+        .collect::<Vec<_>>();
+    super::aiff::pcm16(&bytes, 1, RATE as u32)
+}
+
+#[cfg(all(test, feature = "audio-output"))]
+#[test]
+fn midi_tempo_change_inside_a_note() {
+    let mut data=b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x13\0\x90\x3c\x40\x30\xff\x51\x03\x03\xd0\x90\x30\x80\x3c\0\0\xff\x2f\0".to_vec();
+    let wave = midi_wave(&data).unwrap();
+    assert_eq!(wave.len(), 44 + 12000 * 2);
+    assert!(wave[44..].iter().any(|&v| v != 0));
+    data[9] = 2;
+    assert!(midi_wave(&data).is_none());
+    data[9] = 0;
+    data[12] = 0x80;
+    assert!(midi_wave(&data).is_none());
+}
+
+#[cfg(any(feature = "audio-output", feature = "video-preview"))]
+pub(super) fn ogg_checksum(page: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for (i, &byte) in page.iter().enumerate() {
+        if !(22..26).contains(&i) {
+            crc ^= u32::from(byte) << 24;
+        }
+        for _ in 0..8 {
+            crc = (crc << 1) ^ if crc >> 31 != 0 { 0x04c11db7 } else { 0 };
+        }
+    }
+    crc
 }

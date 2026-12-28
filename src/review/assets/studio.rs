@@ -23,6 +23,9 @@ pub(super) struct Studio {
     metal: f32,
     ao: f32,
     environment: usize,
+    hdr_path: String,
+    hdr_load: Option<HistoryLoad<image::Rgb32FImage>>,
+    hdr: Option<image::Rgb32FImage>,
 }
 impl Default for Studio {
     fn default() -> Self {
@@ -50,6 +53,9 @@ impl Default for Studio {
             metal: 0.,
             ao: 1.,
             environment: 0,
+            hdr_path: String::new(),
+            hdr_load: None,
+            hdr: None,
         }
     }
 }
@@ -179,6 +185,13 @@ impl Studio {
                     [0.67, 0.85, 1.],
                     [1., 0.95, 0.9],
                 ][self.environment];
+                let tint = self.hdr.as_ref().map_or(tint, |img| {
+                    let u = (0.5 + x.atan2(z) / std::f32::consts::TAU).rem_euclid(1.);
+                    let v = 0.5 - y.clamp(-1., 1.).asin() / std::f32::consts::PI;
+                    img.get_pixel(((u * 128.) as u32).min(127), ((v * 64.) as u32).min(63))
+                        .0
+                        .map(|c| c.max(0.))
+                });
                 let nl = x * light[0] + y * a + z * light[2];
                 let h = (2. + 2. * light[2]).max(1e-6).sqrt();
                 let nh = ((nl + z) / h).clamp(0., 1.);
@@ -319,7 +332,19 @@ pub(super) fn compare(sides: &mut [Asset; 2]) {
             b.changed_faces[i] = false;
         }
     }
+    if left.len().saturating_mul(right.len()) <= 500_000 && a.parts.is_some() && b.parts.is_some() {
+        a.distances = deviations(left, right, &a.changed_faces);
+        b.distances = deviations(right, left, &b.changed_faces);
+    }
     for asset in [a, b] {
+        if !asset.distances.is_empty() {
+            let max = asset.distances.iter().copied().fold(0., f32::max);
+            formats::field(
+                &mut asset.fields,
+                "Maximum centroid distance",
+                &format!("{max:.6} model units"),
+            );
+        }
         let n = asset.changed_faces.iter().filter(|v| **v).count();
         formats::field(
             &mut asset.fields,
@@ -352,4 +377,139 @@ fn metallic_response() {
     s.ao = 0.;
     s.intensity = 0.;
     assert_eq!(shade(&s), Color32::BLACK);
+}
+
+// Centroid to closest point on any opposing triangle. Test the interior
+// projection and all three edges, including collapsed triangles.
+fn distance(point: [f64; 3], tri: [[f32; 3]; 3]) -> f64 {
+    type V = [f64; 3];
+    let sub = |a: V, b: V| -> V { std::array::from_fn(|i| a[i] - b[i]) };
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let [a, b, c] = tri.map(|p| p.map(f64::from));
+    let (u, v, w) = (sub(b, a), sub(c, a), sub(point, a));
+    let (uu, uv, vv, uw, vw) = (dot(u, u), dot(u, v), dot(v, v), dot(u, w), dot(v, w));
+    let det = uu * vv - uv * uv;
+    if det > 0. {
+        let (x, y) = ((uw * vv - vw * uv) / det, (vw * uu - uw * uv) / det);
+        if x >= 0. && y >= 0. && x + y <= 1. {
+            let d: V = std::array::from_fn(|i| w[i] - u[i] * x - v[i] * y);
+            return dot(d, d);
+        }
+    }
+    [(a, b), (b, c), (c, a)]
+        .into_iter()
+        .map(|(from, to)| {
+            let (edge, rel) = (sub(to, from), sub(point, from));
+            let t = (dot(edge, rel) / dot(edge, edge).max(f64::MIN_POSITIVE)).clamp(0., 1.);
+            let d: V = std::array::from_fn(|i| rel[i] - t * edge[i]);
+            dot(d, d)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+fn deviations(src: &[[[f32; 3]; 3]], target: &[[[f32; 3]; 3]], changed: &[bool]) -> Vec<f32> {
+    src.iter()
+        .zip(changed)
+        .map(|(tri, &different)| {
+            if !different {
+                return 0.;
+            }
+            let center =
+                std::array::from_fn(|i| tri.iter().map(|p| f64::from(p[i])).sum::<f64>() / 3.);
+            target
+                .iter()
+                .map(|t| distance(center, *t))
+                .fold(f64::INFINITY, f64::min)
+                .sqrt() as f32
+        })
+        .collect()
+}
+#[test]
+fn surface_samples_cover_interior_edges_and_degenerate_faces() {
+    let tri = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+    assert_eq!(distance([0.25, 0.25, 2.], tri), 4.);
+    assert_eq!(distance([1., 1., 0.], tri), 0.5);
+    assert_eq!(distance([1., 0., 0.], [[0.; 3]; 3]), 1.);
+}
+
+// Downsample a user-selected equirectangular environment once on a worker.
+// Retain linear radiance until the material preview applies exposure.
+fn environment(bytes: Vec<u8>) -> Option<image::Rgb32FImage> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format()?,
+        image::ImageFormat::Hdr | image::ImageFormat::OpenExr
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(settings::current().raster_limit());
+    reader.limits(limits);
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if h == 0
+        || h.checked_mul(2)? != w
+        || decoder.total_bytes() > settings::current().raster_limit()
+    {
+        return None;
+    }
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let small = img
+        .resize_exact(128, 64, image::imageops::FilterType::Triangle)
+        .into_rgb32f();
+    small
+        .as_raw()
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(small)
+}
+impl Studio {
+    pub(super) fn lighting_map(&mut self, ui: &mut Ui, root: &Path, sources: &[Source; 2]) {
+        ui.collapsing("HDR environment",|ui|{
+            ui.weak("Local 2:1 HDR or EXR relative to the After model, or Before if deleted. Both sides share the same lighting.");
+            ui.horizontal_wrapped(|ui|{
+                ui.add(chrome::field(&mut self.hdr_path).hint_text("studio.hdr").desired_width(150.).char_limit(512));
+                if ui.button("Load lighting").clicked(){
+                    self.hdr_load=Some(HistoryLoad::Idle);
+                    self.hdr=None;
+                }
+                if ui.button("Clear lighting").clicked(){self.hdr_load=None;self.hdr=None;}
+            });
+        });
+        if let Some(load) = &mut self.hdr_load {
+            let source = sources
+                .iter()
+                .rev()
+                .find(|s| !matches!(s, Source::Absent))
+                .and_then(|s| s.related(&self.hdr_path));
+            let root = root.to_owned();
+            if let Some(img) = load.get(ui, move || {
+                let bytes = source.ok_or("Invalid environment path")?.bytes(&root, 16)?;
+                environment(bytes)
+                    .ok_or_else(|| "Expected a bounded 2:1 HDR or EXR panorama".into())
+            }) {
+                self.hdr = Some(std::mem::take(img));
+                self.hdr_load = None;
+            }
+        }
+        if self.hdr.is_some() {
+            ui.weak("HDR environment active · approximate normal-based lighting");
+        }
+    }
+}
+#[test]
+fn hdr_environment_modulates_lit_views() {
+    let mut studio = Studio::default();
+    studio.hdr = Some(image::Rgb32FImage::from_pixel(
+        128,
+        64,
+        image::Rgb([1., 0., 0.]),
+    ));
+    let color = studio.shade(Color32::WHITE, [0., 0., 1.], 0.);
+    assert!(color.r() > 0 && color.g() == 0 && color.b() == 0);
+    assert!(environment(b"invalid".to_vec()).is_none());
 }

@@ -21,11 +21,48 @@ fn attribute(e: &BytesStart<'_>, name: &[u8]) -> Option<String> {
         .find(|a| a.key.as_ref() == name)?;
     std::str::from_utf8(&a.value).ok().map(str::to_owned)
 }
+#[derive(Default)]
+struct Object {
+    faces: Vec<[[f32; 3]; 3]>,
+    children: Vec<(u32, scene::Mat)>,
+}
+fn placement(e: &BytesStart<'_>) -> Option<(u32, scene::Mat)> {
+    let id = attribute(e, b"objectid")?.parse().ok()?;
+    let mut mat = scene::local(&serde_json::Value::Null)?;
+    if let Some(t) = attribute(e, b"transform") {
+        let mut values = t.split_whitespace();
+        for col in &mut mat {
+            for v in &mut col[..3] {
+                *v = number(values.next()?)?;
+            }
+        }
+        if values.next().is_some() {
+            return None;
+        }
+    }
+    Some((id, mat))
+}
 pub(super) fn mesh(data: &[u8], fields: &mut Fields) -> Option<Plot> {
     let xml = composite::member(data, b"3D/3dmodel.model", 4 * 1024 * 1024)?;
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let result = assembly(&xml, fields);
+    if result.is_none() {
+        field(
+            fields,
+            "Preview issue",
+            "Invalid, empty or oversized 3MF assembly",
+        )
+    }
+    result
+}
+fn assembly(xml: &[u8], fields: &mut Fields) -> Option<Plot> {
+    let mut reader = Reader::from_reader(xml);
+    let mut objects = BTreeMap::new();
+    let mut current = None;
     let mut vertices = vec![];
-    let mut tris = vec![];
+    let mut items = vec![];
+    let mut complete = false;
+    let mut face_count = 0;
+    let mut placements = 0;
     for _ in 0..100000 {
         match reader.read_event().ok()? {
             Event::Empty(e) | Event::Start(e) => match e.local_name().as_ref() {
@@ -34,6 +71,18 @@ pub(super) fn mesh(data: &[u8], fields: &mut Fields) -> Option<Plot> {
                     "Units",
                     &attribute(&e, b"unit").unwrap_or_else(|| "millimeter".into()),
                 ),
+                b"object" => {
+                    let id = attribute(&e, b"id")?.parse::<u32>().ok()?;
+                    if objects.len() >= 512 || objects.insert(id, Object::default()).is_some() {
+                        return None;
+                    }
+                    current = Some(id);
+                    field(
+                        fields,
+                        &format!("3MF part · {id}"),
+                        &attribute(&e, b"name").unwrap_or_else(|| format!("Object {id}")),
+                    );
+                }
                 b"mesh" => vertices.clear(),
                 b"vertex" => vertices.push([
                     number(&attribute(&e, b"x")?)?,
@@ -46,20 +95,120 @@ pub(super) fn mesh(data: &[u8], fields: &mut Fields) -> Option<Plot> {
                             .get(attribute(&e, key)?.parse::<usize>().ok()?)
                             .copied()
                     };
-                    tris.push([v(b"v1")?, v(b"v2")?, v(b"v3")?]);
-                    if tris.len() >= 4000 {
-                        break;
+                    if face_count < 4000 {
+                        objects
+                            .get_mut(&current?)?
+                            .faces
+                            .push([v(b"v1")?, v(b"v2")?, v(b"v3")?]);
+                    }
+                    face_count += 1;
+                }
+                b"item" | b"component" => {
+                    placements += 1;
+                    if placements > 1024 {
+                        return None;
+                    }
+                    let pair = placement(&e)?;
+                    if e.local_name().as_ref() == b"item" {
+                        items.push(pair)
+                    } else {
+                        objects.get_mut(&current?)?.children.push(pair);
                     }
                 }
                 _ => {}
             },
+            Event::End(e) if e.local_name().as_ref() == b"object" => current = None,
             Event::DocType(_) => return None,
-            Event::Eof => break,
+            Event::Eof => {
+                complete = true;
+                break;
+            }
             _ => {}
         }
     }
-    field(fields, "Displayed triangles", &tris.len().to_string());
-    (!tris.is_empty()).then_some(Plot::Mesh(tris))
+    if !complete {
+        return None;
+    }
+    let mut output = vec![];
+    let mut pending = vec![];
+    if items.is_empty() {
+        let identity = scene::local(&serde_json::Value::Null)?;
+        items.extend(
+            objects
+                .iter()
+                .filter(|(_, o)| !o.faces.is_empty())
+                .map(|(&id, _)| (id, identity)),
+        );
+        field(
+            fields,
+            "3MF warning",
+            "No build list · displaying unplaced meshes",
+        );
+    }
+    for (n, (id, m)) in items.into_iter().enumerate().rev() {
+        pending.push((id, m, format!("{n:03}"), 0));
+    }
+    let mut count = 0;
+    while let Some((id, m, path, depth)) = pending.pop() {
+        count += 1;
+        if depth > 16
+            || count > 1024
+            || m.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e12)
+        {
+            return None;
+        }
+        let object = objects.get(&id)?;
+        field(
+            fields,
+            &format!("Placement · {path}"),
+            &format!("Object {id} · {m:?}"),
+        );
+        for face in object.faces.iter().take(4000 - output.len()) {
+            let tri = face.map(|v| scene::apply(&m, v));
+            if tri
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite() || v.abs() > 1e15)
+            {
+                return None;
+            }
+            output.push(tri);
+        }
+        if pending.len() + object.children.len() + count > 1024 {
+            return None;
+        }
+        for (i, (child, t)) in object.children.iter().enumerate().rev() {
+            pending.push((
+                *child,
+                scene::mul(&m, t),
+                format!("{path}/{i:03}"),
+                depth + 1,
+            ));
+        }
+    }
+    if output.len() == 4000 || face_count > 4000 {
+        field(
+            fields,
+            "3MF preview limit",
+            "Up to 4000 source and displayed triangles",
+        )
+    }
+    field(fields, "Displayed triangles", &output.len().to_string());
+    (!output.is_empty()).then_some(Plot::Mesh(output))
+}
+
+#[test]
+fn assembled_instances_and_cycles() {
+    let mut fields = Fields::new();
+    let xml=br#"<model><object id="1"><mesh><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><triangle v1="0" v2="1" v3="2"/></mesh></object><object id="2"><component objectid="1" transform="1 0 0 0 1 0 0 0 1 0 3 0"/></object><build><item objectid="2" transform="2 0 0 0 2 0 0 0 2 1 0 0"/></build></model>"#;
+    let model = assembly(xml, &mut fields).unwrap();
+    assert_eq!(model.geometry()[0][0], [1., 6., 0.]);
+    assert!(fields.contains_key("Placement · 000/000"));
+    assert!(assembly(
+        br#"<model><object id="1"><component objectid="1"/></object><item objectid="1"/></model>"#,
+        &mut Fields::new()
+    )
+    .is_none());
 }
 pub(super) fn gcode(text: &str, fields: &mut Fields) -> Option<Plot> {
     let mut pos = [0f32; 4];
@@ -204,6 +353,7 @@ fn xy(text: &str, part: &str) -> Option<[f32; 3]> {
     Some([number(parts.next()?)?, number(parts.next()?)?, 0.])
 }
 pub(super) fn kicad(text: &str, fields: &mut Fields) -> Option<Plot> {
+    board_info(text, fields);
     let mut edges = vec![];
     for (n, line) in text.lines().take(80000).enumerate() {
         let s = line.trim();
@@ -262,7 +412,12 @@ pub(super) fn kicad(text: &str, fields: &mut Fields) -> Option<Plot> {
         }
     }
     for prefix in ["(segment ", "(gr_line ", "(fp_line "] {
-        for chunk in text.split(prefix).skip(1).take(12000) {
+        for chunk in text
+            .split(prefix)
+            .skip(1)
+            .take(12000)
+            .filter_map(expression)
+        {
             let part = chunk.get(..chunk.len().min(768)).unwrap_or("");
             let (Some(a), Some(b)) = (xy(part, "(start "), xy(part, "(end ")) else {
                 continue;
@@ -504,4 +659,281 @@ fn schematic_wire_points() {
     ));
     assert!(f.contains_key("Component · R5"));
     assert!(f["Wire 0000"].contains("3.0"));
+}
+
+pub(super) fn off(text: &str, f: &mut Fields) -> Option<Plot> {
+    let mut lines = text.lines().take(100000).filter_map(|s| {
+        let row = s.split('#').next()?.trim();
+        (!row.is_empty() && row.len() <= 4096).then_some(row)
+    });
+    let magic = lines.next()?;
+    if !matches!(magic, "OFF" | "COFF") {
+        return None;
+    }
+    let mut counts = lines.next()?.split_whitespace();
+    let n = counts.next()?.parse::<usize>().ok()?;
+    let faces = counts.next()?.parse::<usize>().ok()?;
+    if n > 64000 || faces > 32000 {
+        return None;
+    }
+    let mut vertices = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut row = lines.next()?.split_whitespace();
+        let pos = [
+            number(row.next()?)?,
+            number(row.next()?)?,
+            number(row.next()?)?,
+        ];
+        let color = if magic == "COFF" {
+            let mut rgb = [
+                number(row.next()?)?,
+                number(row.next()?)?,
+                number(row.next()?)?,
+            ];
+            if rgb.iter().all(|&n| (0.0..=1.0).contains(&n)) {
+                rgb = rgb.map(|n| n * 255.)
+            }
+            Some(rgb)
+        } else {
+            None
+        };
+        vertices.push((pos, color));
+    }
+    field(f, "Vertices", &n.to_string());
+    field(f, "Polygons", &faces.to_string());
+    let mut tris = vec![];
+    let mut colors = vec![];
+    for _ in 0..faces {
+        let mut row = lines.next()?.split_whitespace();
+        let count = row.next()?.parse::<usize>().ok()?;
+        if !(3..=256).contains(&count) {
+            return None;
+        }
+        let mut polygon = vec![];
+        for _ in 0..count {
+            polygon.push(*vertices.get(row.next()?.parse::<usize>().ok()?)?);
+        }
+        for edge in polygon[1..].windows(2) {
+            if tris.len() >= 4000 {
+                return None;
+            }
+            let tri = [polygon[0], edge[0], edge[1]];
+            tris.push(tri.map(|p| p.0));
+            colors.push(if magic == "COFF" {
+                let [r, g, b] = [0, 1, 2]
+                    .map(|i| (tri.iter().map(|p| p.1.unwrap()[i]).sum::<f32>() / 3.) as u8);
+                Some(Color32::from_rgb(r, g, b))
+            } else {
+                None
+            });
+        }
+    }
+    field(f, "Triangles", &tris.len().to_string());
+    if magic == "COFF" {
+        field(f, "Vertex colors", "Mean of triangle vertices");
+    }
+    (!tris.is_empty()).then(|| Plot::painted(tris, colors))
+}
+#[test]
+fn colored_off_triangulation() {
+    let mut f = Fields::new();
+    let text = "COFF\n4 1 0\n0 0 0 255 0 0\n1 0 0 255 0 0\n1 1 0 255 0 0\n0 1 0 255 0 0\n4 0 1 2 3";
+    let Plot::Painted(t, c) = off(text, &mut f).unwrap() else {
+        panic!()
+    };
+    assert_eq!(t.len(), 2);
+    assert_eq!(c[1], Some(Color32::RED));
+    assert!(off(&text.replace("2 3", "2 8"), &mut f).is_none());
+}
+
+// Return one balanced KiCad expression. Strings can contain parentheses.
+fn expression(s: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in s.bytes().take(65536).enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quoted && c == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if c == b'"' {
+            quoted = !quoted;
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        if c == b'(' {
+            depth += 1;
+        }
+        if c == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return s.get(..i);
+            }
+        }
+    }
+    None
+}
+fn board_info(text: &str, f: &mut Fields) {
+    let quoted = |s: &str| {
+        s.trim_start()
+            .strip_prefix('"')?
+            .split_once('"')
+            .map(|v| v.0.chars().take(80).collect::<String>())
+    };
+    for item in text
+        .split("(footprint ")
+        .skip(1)
+        .take(512)
+        .filter_map(expression)
+    {
+        let Some(reference) = item
+            .split_once("(property \"Reference\"")
+            .and_then(|p| quoted(p.1))
+            .or_else(|| {
+                item.split_once("(fp_text reference ")
+                    .and_then(|p| quoted(p.1))
+            })
+        else {
+            continue;
+        };
+        if let Some(pos) = xy(item.split("(property").next().unwrap_or(""), "(at ") {
+            field(
+                f,
+                &format!("Placement · {reference}"),
+                &format!("{}, {} mm", pos[0], pos[1]),
+            );
+        }
+        for pad in item.split("(pad ").skip(1).take(256).filter_map(expression) {
+            if let (Some(pin), Some(net)) = (
+                quoted(pad),
+                pad.split_once("(net ").and_then(|p| p.1.split_once(')')),
+            ) {
+                field(f, &format!("Connection · {reference}/{pin}"), net.0);
+            }
+        }
+    }
+    let mut outlines = Vec::new();
+    let mut min = [f32::MAX; 2];
+    let mut max = [f32::MIN; 2];
+    for tag in ["(gr_line ", "(gr_rect "] {
+        for item in text.split(tag).skip(1).take(4096).filter_map(expression) {
+            if !item.contains("(layer \"Edge.Cuts\")") && !item.contains("(layer Edge.Cuts)") {
+                continue;
+            }
+            let (Some(a), Some(b)) = (xy(item, "(start "), xy(item, "(end ")) else {
+                continue;
+            };
+            for p in [a, b] {
+                for i in 0..2 {
+                    min[i] = min[i].min(p[i]);
+                    max[i] = max[i].max(p[i]);
+                }
+            }
+            let mut ends = [format!("{a:?}"), format!("{b:?}")];
+            ends.sort();
+            outlines.push(format!("{tag}{ends:?}"));
+        }
+    }
+    if !outlines.is_empty() {
+        outlines.sort();
+        field(
+            f,
+            "Board line/rectangle extent",
+            &format!("{:.3} × {:.3} mm", max[0] - min[0], max[1] - min[1]),
+        );
+        field(
+            f,
+            "Board line/rectangle outline",
+            &format!("{:x}", Sha256::digest(outlines.join("\n"))),
+        );
+    }
+}
+#[test]
+fn pcb_placement_pads_and_outline() {
+    let mut f = Fields::new();
+    board_info(
+        r#"(footprint "part" (at 1 2) (property "Reference" "R1") (pad "1" smd (net 2 "GND")))
+    (gr_rect (start 0 0) (end 25 10) (layer "Edge.Cuts"))"#,
+        &mut f,
+    );
+    assert_eq!(f["Placement · R1"], "1, 2 mm");
+    assert_eq!(f["Connection · R1/1"], "2 \"GND\"");
+    assert_eq!(f["Board line/rectangle extent"], "25.000 × 10.000 mm");
+}
+
+pub(super) fn amf(text: &str, f: &mut Fields) -> Option<Plot> {
+    let mut reader = Reader::from_str(text);
+    let mut vertices = vec![];
+    let mut faces = vec![];
+    let mut point = [None; 3];
+    let mut tri = [None; 3];
+    let mut seen = false;
+    for _ in 0..100000 {
+        match reader.read_event().ok()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"amf" => {
+                    seen = true;
+                    field(
+                        f,
+                        "Units",
+                        &attribute(&e, b"unit").unwrap_or_else(|| "millimeter".into()),
+                    );
+                }
+                b"object" => vertices.clear(),
+                b"vertex" => point = [None; 3],
+                b"triangle" => tri = [None; 3],
+                b"x" | b"y" | b"z" => {
+                    let i = usize::from(e.local_name().as_ref()[0] - b'x');
+                    point[i] = Some(number(&reader.read_text(e.name()).ok()?.decode().ok()?)?);
+                }
+                b"v1" | b"v2" | b"v3" => {
+                    let i = usize::from(e.local_name().as_ref()[1] - b'1');
+                    let n = reader
+                        .read_text(e.name())
+                        .ok()?
+                        .decode()
+                        .ok()?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()?;
+                    tri[i] = Some(*vertices.get(n)?);
+                }
+                b"constellation" => field(
+                    f,
+                    "AMF limitation",
+                    "Raw objects only · instance transforms omitted",
+                ),
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"vertex" => vertices.push([point[0]?, point[1]?, point[2]?]),
+                b"triangle" => {
+                    faces.push([tri[0]?, tri[1]?, tri[2]?]);
+                    if faces.len() == 4000 {
+                        break;
+                    }
+                }
+                _ => {}
+            },
+            Event::DocType(_) => return None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    (seen && !faces.is_empty()).then_some(Plot::Mesh(faces))
+}
+#[test]
+fn amf_vertex_indices() {
+    let xml="<amf><object><mesh><vertices><vertex><coordinates><x>1</x><y>2</y><z>3</z></coordinates></vertex></vertices><volume><triangle><v1>0</v1><v2>0</v2><v3>0</v3></triangle></volume></mesh></object></amf>";
+    assert_eq!(
+        amf(xml, &mut Fields::new()).unwrap().geometry()[0][0],
+        [1., 2., 3.]
+    );
+    assert!(amf(&xml.replace("<v2>0", "<v2>1"), &mut Fields::new()).is_none());
 }

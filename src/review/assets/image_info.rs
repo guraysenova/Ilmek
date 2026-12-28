@@ -75,7 +75,7 @@ fn png_properties() {
     assert!(fields.contains_key("Encoded / decoded size"));
 }
 
-fn directory(d: &[u8], f: &mut Fields) -> Option<()> {
+pub(super) fn directory(d: &[u8], f: &mut Fields) -> Option<()> {
     let little = match d.get(..4)? {
         b"II*\0" => true,
         b"MM\0*" => false,
@@ -221,4 +221,101 @@ fn geo_keys_and_short_metadata() {
     assert_eq!(f["Geographic CRS"], "EPSG:4326");
     assert_eq!(f["EXIF · ISO"], "400");
     assert!(directory(&d[..33], &mut f).is_none());
+}
+
+// TIFF-based cameras can store a complete JPEG in an IFD. Follow bounded
+// SubIFD lists and next-directory links, never offsets outside this buffer.
+pub(in crate::review) fn camera_preview(data: &[u8]) -> Option<&[u8]> {
+    let little = match data.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let short = |p: usize| {
+        let b = data.get(p..)?.get(..2)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        } as usize)
+    };
+    let long = |p: usize| {
+        let b = data.get(p..)?.get(..4)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        } as usize)
+    };
+    let mut stack = vec![long(4)?];
+    let mut seen = BTreeSet::new();
+    let mut best = &data[..0];
+    while let Some(start) = stack.pop() {
+        if start == 0 || !seen.insert(start) {
+            continue;
+        }
+        if seen.len() > 16 {
+            break;
+        }
+        let Some(n) = short(start).filter(|&n| n <= 512) else {
+            continue;
+        };
+        let mut jpeg = [0; 2];
+        let mut strip = [0; 2];
+        for i in 0..n {
+            let p = start + 2 + i * 12;
+            let tag = short(p)?;
+            let count = long(p + 4)?;
+            if short(p + 2)? != 4 {
+                continue;
+            }
+            let value = long(p + 8)?;
+            if tag == 330 && (1..=16).contains(&count) {
+                if count == 1 {
+                    stack.push(value)
+                } else {
+                    for k in 0..count {
+                        stack.push(long(value.checked_add(4 * k)?)?);
+                    }
+                }
+            }
+            if count != 1 {
+                continue;
+            }
+            match tag {
+                513 => jpeg[0] = value,
+                514 => jpeg[1] = value,
+                273 => strip[0] = value,
+                279 => strip[1] = value,
+                _ => (),
+            }
+        }
+        for [offset, len] in [jpeg, strip] {
+            if len <= best.len() || len > 16 * 1024 * 1024 {
+                continue;
+            }
+            if let Some(bytes) = data
+                .get(offset..)
+                .and_then(|d| d.get(..len))
+                .filter(|b| b.starts_with(b"\xff\xd8\xff"))
+            {
+                best = bytes;
+            }
+        }
+        if let Some(next) = long(start + 2 + n * 12) {
+            stack.push(next);
+        }
+    }
+    (!best.is_empty()).then_some(best)
+}
+
+#[test]
+fn camera_ifd_handles_cycles_and_truncation() {
+    let mut data = b"II*\0\x08\0\0\0".to_vec();
+    for word in [2u16, 513, 4, 1, 0, 38, 0, 514, 4, 1, 0, 4, 0, 8, 0] {
+        data.extend(word.to_le_bytes())
+    }
+    data.extend([255, 216, 255, 217]);
+    assert_eq!(camera_preview(&data).unwrap(), &data[38..]);
+    assert!(camera_preview(&data[..41]).is_none());
 }

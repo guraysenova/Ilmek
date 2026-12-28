@@ -114,3 +114,68 @@ pub(super) fn isolate(data: &[u8], id: u32) -> Option<Vec<animation::Frame>> {
     }
     frame(bytes)
 }
+
+// PDN3 places a UTF-8 XML header before a serialized .NET object graph.
+// Only read the thumbnail and scalar dimensions. Never deserialize the body.
+pub(super) fn paint_net(data: &[u8], fields: &mut Fields) -> Option<plot::Plot> {
+    let d = data.strip_prefix(b"PDN3")?;
+    let n = u32::from_le_bytes([*d.first()?, *d.get(1)?, *d.get(2)?, 0]) as usize;
+    if n > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut xml = Reader::from_reader(d.get(3..3 + n)?);
+    for _ in 0..256 {
+        match xml.read_event().ok()? {
+            Event::Start(e) | Event::Empty(e) => {
+                let name = e.name();
+                for attr in e.attributes().take(32) {
+                    let attr = attr.ok()?;
+                    match (name.as_ref(), attr.key.as_ref()) {
+                        (b"pdnImage", b"width" | b"height" | b"layers") => {
+                            let v = std::str::from_utf8(&attr.value).ok()?.parse::<u32>().ok()?;
+                            field(
+                                fields,
+                                &format!(
+                                    "Paint.NET {}",
+                                    std::str::from_utf8(attr.key.as_ref()).ok()?
+                                ),
+                                &v.to_string(),
+                            );
+                        }
+                        (b"thumb", b"png") => {
+                            let bytes = scene::base64(std::str::from_utf8(&attr.value).ok()?)?;
+                            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                                return None;
+                            }
+                            for dim in bytes.get(16..24)?.chunks_exact(4) {
+                                if !(1..=1024).contains(&u32::from_be_bytes(dim.try_into().ok()?)) {
+                                    return None;
+                                }
+                            }
+                            field(fields, "Paint.NET preview", "Saved PNG thumbnail only");
+                            return Some(plot::Plot::Animation(frame(bytes)?));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::DocType(_) | Event::Eof => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn paint_net_only_reads_header() {
+    let xml=br#"<pdnImage width="128" layers="3"><thumb png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="/></pdnImage>"#;
+    let mut data = b"PDN3".to_vec();
+    data.extend([xml.len() as u8, 0, 0]);
+    data.extend(xml);
+    data.extend(b"opaque payload");
+    let mut f = Fields::new();
+    assert!(paint_net(&data, &mut f).is_some());
+    assert_eq!(f["Paint.NET layers"], "3");
+    data[6] = 255;
+    assert!(paint_net(&data, &mut f).is_none());
+}

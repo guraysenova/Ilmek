@@ -2,7 +2,7 @@
 use super::*;
 use formats::field;
 fn word(data: &[u8], offset: usize) -> Option<usize> {
-    Some(u16::from_be_bytes(data.get(offset..offset + 2)?.try_into().ok()?) as usize)
+    Some(u16::from_be_bytes(data.get(offset..)?.get(..2)?.try_into().ok()?) as usize)
 }
 fn varint(cursor: &mut &[u8]) -> Option<u64> {
     let mut out = 0;

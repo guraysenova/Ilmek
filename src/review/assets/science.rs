@@ -3,7 +3,7 @@ use formats::field;
 use plot::Plot;
 use serde_json::Value;
 fn long(data: &[u8], i: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(data.get(i..i + 4)?.try_into().ok()?) as usize)
+    Some(u32::from_le_bytes(data.get(i..)?.get(..4)?.try_into().ok()?) as usize)
 }
 pub(super) fn vox(data: &[u8], fields: &mut Fields) -> Option<Plot> {
     if data.get(8..12)? != b"MAIN" {
@@ -75,7 +75,7 @@ pub(super) fn tensors(data: &[u8], fields: &mut Fields) -> Option<()> {
         return None;
     }
     let end = 8 + len as usize;
-    let header: Value = serde_json::from_slice(data.get(8..end)?).ok()?;
+    let header: Value = bounded::json(data.get(8..end)?)?;
     let body = data.get(end..)?;
     let mut spent = 0;
     let mut total = 0u64;
@@ -122,7 +122,7 @@ pub(super) fn numpy(data: &[u8], fields: &mut Fields) -> Option<Plot> {
     if len > 65536 {
         return None;
     }
-    let header = std::str::from_utf8(data.get(start..start + len)?).ok()?;
+    let header = std::str::from_utf8(data.get(start..)?.get(..len)?).ok()?;
     field(fields, "NumPy header", header.trim());
     let size = if header.contains("'<f4'") {
         4
@@ -443,7 +443,7 @@ impl Volume {
         if len > 65536 {
             return None;
         }
-        let header = std::str::from_utf8(data.get(start..start + len)?).ok()?;
+        let header = std::str::from_utf8(data.get(start..)?.get(..len)?).ok()?;
         if !header
             .split_once("fortran_order")?
             .1
@@ -539,7 +539,7 @@ impl Volume {
     }
 }
 impl Slice {
-    pub(super) fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
         if !sides
             .iter()
             .any(|s| s.fields.contains_key("Voxels") || s.fields.contains_key("NumPy header"))
@@ -551,7 +551,8 @@ impl Slice {
             let Some(volumes)=self.data.get(ui,move||Ok(inputs.map(|data|Volume::read(&data))))else{return};
             let depth=volumes.iter().flatten().map(Volume::depth).max().unwrap_or(0);
             if depth==0{ui.weak("Requires C-order float arrays of rank 1–3 or XYZI voxels.");return}
-            ui.horizontal_wrapped(|ui|{
+            chrome::heading(tools,"Slice");
+            tools.horizontal_wrapped(|ui|{
                 ui.add(egui::Slider::new(&mut self.index,0..=depth-1).text("Slice"));
                 ui.checkbox(&mut self.grid,"Grid");
                 ui.checkbox(&mut self.numbers,"Table");
@@ -622,4 +623,60 @@ fn finite_samples_retain_indices_and_slice_bounds() {
     assert_eq!(f["Value 0001"], "1");
     data.pop();
     assert!(Volume::read(&data).is_none());
+}
+
+pub(super) fn binvox(data: &[u8], f: &mut Fields) -> Option<Plot> {
+    let end = data
+        .get(..data.len().min(1024))?
+        .windows(5)
+        .position(|w| w == b"data\n")?;
+    let mut header = std::str::from_utf8(&data[..end]).ok()?.lines();
+    if header.next()? != "#binvox 1" {
+        return None;
+    }
+    let mut dim = header
+        .find_map(|s| s.strip_prefix("dim "))?
+        .split_whitespace();
+    let mut next = || {
+        dim.next()?
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1024).contains(n))
+    };
+    let (x, y, z) = (next()?, next()?, next()?);
+    let volume = x * y * z;
+    let mut index = 0usize;
+    let mut filled = 0usize;
+    let mut points = Vec::new();
+    let records = &data[end + 5..];
+    if records.len() % 2 != 0 || records.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    for pair in records.chunks_exact(2) {
+        let n = usize::from(pair[1]);
+        if n == 0 || pair[0] > 1 || index + n > volume {
+            return None;
+        }
+        if pair[0] == 1 {
+            filled += n;
+            for k in (index..index + n).take(32000 - points.len()) {
+                points.push([(k / (y * z)) as f32, (k % y) as f32, ((k / y) % z) as f32]);
+            }
+        }
+        index += n;
+    }
+    if index != volume {
+        return None;
+    }
+    formats::field(f, "Voxel grid", &format!("{x} × {y} × {z}"));
+    formats::field(f, "Occupied voxels", &filled.to_string());
+    formats::field(f, "Points shown", &points.len().to_string());
+    Some(Plot::Points(points))
+}
+#[test]
+fn voxel_runs_respect_dimensions() {
+    let mut f = Fields::new();
+    assert!(binvox(b"#binvox 1\ndim 2 2 2\ndata\n\0\x06\x01\x02", &mut f).is_some());
+    assert_eq!(f["Occupied voxels"], "2");
+    assert!(binvox(b"#binvox 1\ndim 2 2 2\ndata\n\x01\x09", &mut f).is_none());
 }

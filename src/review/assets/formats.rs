@@ -48,7 +48,7 @@ fn tree(value: &Value, path: &str, fields: &mut Fields, refs: &mut Vec<String>) 
         _ => field(fields, path, &value.to_string()),
     }
 }
-fn wav(data: &[u8], fields: &mut Fields) -> Option<Plot> {
+pub(super) fn wav(data: &[u8], fields: &mut Fields) -> Option<Plot> {
     let mut rest = data.get(12..)?;
     let mut fmt = None;
     let mut pcm = None;
@@ -133,6 +133,7 @@ fn wav(data: &[u8], fields: &mut Fields) -> Option<Plot> {
         &format!("{:.4}", total as f64 / rate as f64),
     );
     levels(samples, fields);
+    loudness(samples, channels, rate, fields);
     silence(samples, channels, rate, fields);
     let peaks = samples
         .chunks(frames.div_ceil(512).max(1) * channels * 2)
@@ -177,6 +178,34 @@ fn deps(root: &Path, src: &Source, refs: Vec<String>, fields: &mut Fields) {
 pub(super) fn analyse(root: &Path, src: &Source, data: &[u8], fields: &mut Fields) -> Plot {
     analyse_as(root, src, data, fields, registry::detect(src.name(), data))
 }
+// Reserve space for semantic fields before adding a potentially huge JSON tree.
+// Only actual glTF buffer/image URIs can request reads from the checkout.
+fn model(root: &Path, src: &Source, doc: &Value, bin: Option<&[u8]>, fields: &mut Fields) -> Plot {
+    let mut refs = Vec::new();
+    for group in ["buffers", "images"] {
+        for item in doc[group].as_array().into_iter().flatten().take(64) {
+            let Some(uri) = item["uri"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+            else {
+                continue;
+            };
+            if !refs.iter().any(|v| v == uri) {
+                refs.push(uri.to_owned())
+            }
+            if refs.len() >= 12 {
+                break;
+            }
+        }
+    }
+    deps(root, src, refs, fields);
+    let plot = gltf::mesh(root, src, doc, bin, fields).unwrap_or_else(|| {
+        field(fields, "Geometry", "Missing or unsupported triangle data");
+        Plot::None
+    });
+    tree(doc, "$", fields, &mut Vec::new());
+    plot
+}
 pub(super) fn analyse_as(
     root: &Path,
     src: &Source,
@@ -184,6 +213,37 @@ pub(super) fn analyse_as(
     fields: &mut Fields,
     ext: String,
 ) -> Plot {
+    if registry::camera(&ext) {
+        image_info::directory(data, fields);
+        if let Some(jpeg) = image_info::camera_preview(data) {
+            field(fields, "Embedded JPEG bytes", &jpeg.len().to_string());
+            field(
+                fields,
+                "Preview support",
+                "Image displays the embedded JPEG. RAW sensor values are not developed.",
+            );
+        } else {
+            field(
+                fields,
+                "Preview issue",
+                "No supported embedded JPEG found in the camera file.",
+            );
+        }
+        return Plot::None;
+    }
+    if ext == "binvox" {
+        return science::binvox(data, fields).unwrap_or_else(|| {
+            field(
+                fields,
+                "Preview issue",
+                "Expected BINVOX 1 with complete run lengths.",
+            );
+            Plot::None
+        });
+    }
+    if containers::supports(&ext) {
+        return containers::inspect(data, &ext, fields);
+    }
     #[cfg(feature = "pdf-preview")]
     if ext == "pdf" && data.starts_with(b"%PDF-") {
         if let Ok(doc) = hayro::hayro_syntax::Pdf::new(data.to_vec()) {
@@ -211,15 +271,23 @@ pub(super) fn analyse_as(
             Plot::None
         });
     }
-    if matches!(ext.as_str(), "aiff" | "aif") {
-        field(fields, "Container", "AIFF");
+    if matches!(ext.as_str(), "au" | "snd" | "aiff" | "aif") {
+        field(
+            fields,
+            "Container",
+            if data.starts_with(b".snd") {
+                "AU"
+            } else {
+                "AIFF"
+            },
+        );
         return aiff::wave(data)
             .and_then(|v| wav(&v, fields))
             .unwrap_or_else(|| {
                 field(
                     fields,
                     "Audio",
-                    "Invalid AIFF or unsupported non-integer PCM, rate or bit depth",
+                    "Invalid AIFF/AU or unsupported non-integer PCM, rate or bit depth",
                 );
                 Plot::None
             });
@@ -335,8 +403,17 @@ pub(super) fn analyse_as(
     if data.starts_with(b"\x93NUMPY") {
         return science::numpy(data, fields).unwrap_or_default();
     }
-    if ext == "las" {
-        return spatial::las(data, fields).unwrap_or_default();
+    if matches!(ext.as_str(), "las" | "laz") {
+        return spatial::las(data, fields).unwrap_or_else(|| {
+            if !fields.contains_key("LAZ preview") {
+                field(
+                    fields,
+                    "Preview issue",
+                    "Malformed or unsupported LAS point records",
+                );
+            }
+            Plot::None
+        });
     }
     if ext == "shp" {
         return spatial::shp(data, fields).unwrap_or_default();
@@ -365,9 +442,7 @@ pub(super) fn analyse_as(
     }
     if data.starts_with(b"glTF") {
         if let Some((json, bin)) = gltf::container(data) {
-            tree(&json, "$", fields, &mut refs);
-            deps(root, src, refs, fields);
-            return gltf::mesh(root, src, &json, Some(bin), fields).unwrap_or_default();
+            return model(root, src, &json, Some(bin), fields);
         }
         field(fields, "Geometry", "Missing or invalid GLB chunks");
         return Plot::None;
@@ -381,6 +456,23 @@ pub(super) fn analyse_as(
             );
             Plot::None
         });
+    }
+    if matches!(ext.as_str(), "mka" | "mkv" | "webm") {
+        if media::tracks(data, fields).is_none() {
+            field(
+                fields,
+                "Preview issue",
+                "Missing or unsupported Matroska track directory",
+            );
+        } else if let Some(plot) = media::matroska(data, fields) {
+            return plot;
+        } else {
+            field(
+                fields,
+                "Video playback",
+                "Track metadata only. Compressed video frames are unavailable.",
+            );
+        }
     }
     #[cfg(feature = "audio-output")]
     if matches!(
@@ -454,6 +546,28 @@ pub(super) fn analyse_as(
     }
     if data.starts_with(b"PK\x03\x04") {
         zip_entries(data, fields);
+        if ext == "mxl" {
+            let score = fields
+                .keys()
+                .filter_map(|s| s.strip_prefix("Entry · "))
+                .find(|s| {
+                    !s.starts_with("META-INF/")
+                        && (s.ends_with(".xml") || s.ends_with(".musicxml"))
+                        && archive::safe(s)
+                })
+                .map(str::to_owned);
+            return score
+                .and_then(|path| composite::member(data, path.as_bytes(), 2 * 1024 * 1024))
+                .and_then(|xml| score::parse(&xml, "musicxml", fields))
+                .unwrap_or_else(|| {
+                    field(
+                        fields,
+                        "Preview issue",
+                        "No readable MusicXML score within the 2 MiB member limit.",
+                    );
+                    Plot::None
+                });
+        }
         if ext == "epub" {
             return document::book(data, fields)
                 .map(Plot::Document)
@@ -572,6 +686,23 @@ pub(super) fn analyse_as(
         return Plot::None;
     }
     match ext.as_str() {
+        "amf" => return engineering::amf(text, fields).unwrap_or_default(),
+        "off" | "coff" => {
+            return engineering::off(text, fields).unwrap_or_else(|| {
+                field(
+                    fields,
+                    "Preview issue",
+                    "Expected OFF or COFF faces within the 4000 triangle limit.",
+                );
+                Plot::None
+            })
+        }
+        "graphml" => return diagram::graphml(text, fields).unwrap_or_default(),
+        "psv" => {
+            return data::table(data, b'|', fields)
+                .map(Plot::Table)
+                .unwrap_or_default()
+        }
         "sql" => return schema::sql(text, fields).unwrap_or_default(),
         "dot" | "gv" | "mmd" | "mermaid" | "puml" | "plantuml" | "drawio" | "excalidraw" => {
             return diagram::parse(text, &ext, fields).unwrap_or_else(|| {
@@ -607,7 +738,22 @@ pub(super) fn analyse_as(
     }
     if matches!(
         ext.as_str(),
-        "glsl" | "hlsl" | "wgsl" | "shader" | "gdshader" | "vert" | "frag"
+        "glsl"
+            | "hlsl"
+            | "wgsl"
+            | "shader"
+            | "gdshader"
+            | "vert"
+            | "frag"
+            | "metal"
+            | "comp"
+            | "geom"
+            | "tesc"
+            | "tese"
+            | "glslinc"
+            | "hlsli"
+            | "cginc"
+            | "compute"
     ) {
         super::text::developer(text, &ext, fields);
         return Plot::Document(document::shader(text, fields));
@@ -670,15 +816,16 @@ pub(super) fn analyse_as(
                 }
             }
         }
-        "xml" | "mtlx" | "xliff" | "resx" | "xlf" | "xaml" | "ui" | "tmx" | "tsx" | "musicxml"
-        | "csproj" | "nuspec" | "xsd" | "gpx" | "kml"
+        "xml" | "mtlx" | "xliff" | "resx" | "xlf" | "xaml" | "ui" | "fxml" | "axaml" | "uxml"
+        | "xib" | "storyboard" | "x3d" | "scml" | "tmx" | "tsx" | "musicxml" | "csproj"
+        | "nuspec" | "xsd" | "gpx" | "kml"
             if text.trim_start().starts_with('<') =>
         {
             Some(data::xml(text, fields))
         }
         "toml" | "lock" => Some(data::toml(text, fields)),
         "yaml" | "yml" => Some(
-            serde_yaml_ng::from_str::<Value>(text)
+            bounded::yaml(text)
                 .map(|v| {
                     schema::json(&v, fields);
                     tree(&v, "$", fields, &mut refs)
@@ -692,12 +839,23 @@ pub(super) fn analyse_as(
             field(fields, "Reader", msg)
         }
         if result.is_ok()
-            && (matches!(ext.as_str(), "xaml" | "ui" | "mtlx")
-                || ext == "xml"
-                    && src
-                        .name()
-                        .split('/')
-                        .any(|p| p == "layout" || p.starts_with("layout-")))
+            && (matches!(
+                ext.as_str(),
+                "xaml"
+                    | "ui"
+                    | "fxml"
+                    | "axaml"
+                    | "uxml"
+                    | "xib"
+                    | "storyboard"
+                    | "x3d"
+                    | "scml"
+                    | "mtlx"
+            ) || ext == "xml"
+                && src
+                    .name()
+                    .split('/')
+                    .any(|p| p == "layout" || p.starts_with("layout-")))
         {
             return diagram::layout(text, fields).unwrap_or_default();
         }
@@ -724,7 +882,18 @@ pub(super) fn analyse_as(
             | "jsonc"
     ) || text.trim_start().starts_with(['{', '['])
     {
-        if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if let Some(value) = bounded::json(text.as_bytes()) {
+            if ext == "json" && value["ogmoVersion"].is_string() {
+                if let Some(plot) = drawing::ogmo(&value, fields) {
+                    return plot;
+                }
+            }
+            if ext == "xcstrings" {
+                if locale::xcstrings(&value, fields).is_none() {
+                    field(fields, "Preview issue", "Invalid Apple string catalog");
+                }
+                return Plot::None;
+            }
             if matches!(ext.as_str(), "tmj" | "tsj")
                 || matches!(value["type"].as_str(), Some("tileset" | "map"))
             {
@@ -757,12 +926,15 @@ pub(super) fn analyse_as(
             {
                 locale::json(&value, fields);
             }
+            if ext == "gltf" {
+                return model(root, src, &value, None, fields);
+            }
             schema::json(&value, fields);
             if ext == "ipynb" {
                 document::cell_ids(&value, fields);
             }
             tree(&value, "$", fields, &mut refs);
-            if matches!(ext.as_str(), "gltf" | "tmj" | "tsj")
+            if matches!(ext.as_str(), "tmj" | "tsj")
                 || matches!(value["type"].as_str(), Some("map" | "tileset"))
             {
                 deps(root, src, refs, fields)
@@ -771,12 +943,6 @@ pub(super) fn analyse_as(
                 return document::notebook(&value)
                     .map(Plot::Document)
                     .unwrap_or_default();
-            }
-            if ext == "gltf" {
-                return gltf::mesh(root, src, &value, None, fields).unwrap_or_else(|| {
-                    field(fields, "Geometry", "Missing or unsupported triangle data");
-                    Plot::None
-                });
             }
             if filename == "package-lock.json" {
                 return diagram::packages(&value, fields).unwrap_or_default();
@@ -797,7 +963,10 @@ pub(super) fn analyse_as(
                 return drawing::geo(&value, fields).unwrap_or_default();
             }
             if ext == "tmj" || value["type"] == "map" {
-                return drawing::tiled(&value, fields).unwrap_or_default();
+                let ids = drawing::tiled(&value, fields);
+                return drawing::render_map(root, src, &value, fields)
+                    .or(ids)
+                    .unwrap_or_default();
             }
             return Plot::None;
         }
@@ -1020,6 +1189,15 @@ pub(super) fn zip_entries(data: &[u8], fields: &mut Fields) {
     };
     let mut pos = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
     let mut largest = (0, String::new());
+    let mut expanded = 0u64;
+    let mut suspicious = 0;
+    if u16::from_le_bytes([header[10], header[11]]) > 4096 {
+        field(
+            fields,
+            "Archive limit",
+            "Over 4096 entries · member previews disabled",
+        );
+    }
     for _ in 0..u16::from_le_bytes([header[10], header[11]]).min(4096) {
         let Some(h) = data.get(pos..pos + 46) else {
             break;
@@ -1045,10 +1223,26 @@ pub(super) fn zip_entries(data: &[u8], fields: &mut Fields) {
                 if len(8) & 1 == 1 { " · encrypted" } else { "" }
             ),
         );
+        expanded += u64::from(val(24));
+        if val(24) > val(20).saturating_mul(1024).max(65536) || val(24) > 32 * 1024 * 1024 {
+            suspicious += 1;
+        }
         if val(24) > largest.0 {
             largest = (val(24), String::from_utf8_lossy(name).into_owned())
         }
         pos += 46 + len(28) + len(30) + len(32);
+    }
+    field(
+        fields,
+        "Declared bytes · sampled entries",
+        &expanded.to_string(),
+    );
+    if suspicious > 0 {
+        field(
+            fields,
+            "Archive warning",
+            &format!("{suspicious} entries exceed size or expansion limits and cannot be opened"),
+        );
     }
     if largest.0 > 0 {
         field(fields, "Largest entry", &largest.1)
@@ -1176,6 +1370,7 @@ fn compressed(data: &[u8], fields: &mut Fields) -> Option<Plot> {
         ),
     );
     levels(&pcm, fields);
+    loudness(&pcm, channels, rate, fields);
     silence(&pcm, channels, rate, fields);
     let peaks = pcm
         .chunks((pcm.len() / 2).div_ceil(512) * 2)
@@ -1281,4 +1476,92 @@ fn swatches(data: &[u8], fields: &mut Fields) -> Option<Plot> {
         colors.push(Color32::from_rgb(r, g, b));
     }
     (!colors.is_empty()).then_some(Plot::Palette(colors))
+}
+
+// K-weighted 400 ms windows at 100 ms intervals, using 48 kHz coefficients.
+// Restrict this estimate to mono/stereo, where channel weights are both 1.
+fn loudness(pcm: &[u8], channels: usize, rate: u32, f: &mut Fields) {
+    if rate != 48000 || !matches!(channels, 1 | 2) {
+        return;
+    }
+    fn filter(x: f64, state: &mut [f64; 2], b: [f64; 3], a: [f64; 2]) -> f64 {
+        let y = b[0] * x + state[0];
+        state[0] = b[1] * x - a[0] * y + state[1];
+        state[1] = b[2] * x - a[1] * y;
+        y
+    }
+    let mut shelf = [[0.; 2]; 2];
+    let mut high = [[0.; 2]; 2];
+    let mut energy = Vec::new();
+    for block in pcm.chunks_exact(4800 * 2 * channels) {
+        let mut sum = 0.;
+        for (i, pair) in block.chunks_exact(2).enumerate() {
+            let ch = i % channels;
+            let raw = f64::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.;
+            let x = filter(
+                raw,
+                &mut shelf[ch],
+                [1.53512485958697, -2.69169618940638, 1.19839281085285],
+                [-1.69065929318241, 0.73248077421585],
+            );
+            let y = filter(
+                x,
+                &mut high[ch],
+                [1., -2., 1.],
+                [-1.99004745483398, 0.99007225036621],
+            );
+            sum += y * y;
+        }
+        energy.push(sum / 4800.);
+    }
+    if energy.len() < 4 {
+        return;
+    }
+    let db = |x: f64| -0.691 + 10. * x.log10();
+    let gated = |limit: f64| {
+        let mut sum = 0.;
+        let mut count = 0;
+        for frame in energy.windows(4) {
+            let mean = frame.iter().sum::<f64>() / 4.;
+            if db(mean) > limit {
+                sum += mean;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| db(sum / f64::from(count)))
+    };
+    let level = gated(-70.).and_then(|n| gated((n - 10.).max(-70.)));
+    field(
+        f,
+        "Integrated loudness estimate",
+        &level
+            .map(|v| format!("{v:.2} LUFS"))
+            .unwrap_or_else(|| "Below gate".into()),
+    );
+}
+#[test]
+fn gated_loudness_tracks_gain_and_ignores_silence() {
+    let mut f = Fields::new();
+    loudness(&vec![0; 48000], 1, 48000, &mut f);
+    assert_eq!(f["Integrated loudness estimate"], "Below gate");
+    let level = |n: i16| {
+        let samples = (0..48000)
+            .flat_map(|i| {
+                if i % 48 < 24 {
+                    n.to_le_bytes()
+                } else {
+                    (-n).to_le_bytes()
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut f = Fields::new();
+        loudness(&samples, 1, 48000, &mut f);
+        f["Integrated loudness estimate"]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    assert!((level(2000) - level(1000) - 6.02).abs() < 0.02);
 }

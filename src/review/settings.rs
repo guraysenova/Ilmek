@@ -23,6 +23,11 @@ pub(crate) struct Options {
     pub pointer_only: bool,
     pub no_thumbnails: bool,
     pub raster_mib: u16,
+    pub frame_mib: u8,
+    pub texture_mib: u8,
+    pub software_graphics: bool,
+    pub split_direction: usize,
+    pub skip_analysis: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -45,6 +50,11 @@ impl Default for Options {
             compact: false,
             input_mib: 32,
             raster_mib: 160,
+            frame_mib: 32,
+            texture_mib: 32,
+            software_graphics: false,
+            split_direction: 0,
+            skip_analysis: false,
             cache_percent: 100,
             pointer_only: false,
             no_thumbnails: false,
@@ -63,26 +73,63 @@ pub(super) fn current() -> Options {
     CURRENT.with(|c| c.get())
 }
 impl Options {
+    pub(crate) fn acceleration(self, automatic: bool) -> eframe::HardwareAcceleration {
+        if self.software_graphics && !automatic && !cfg!(target_os = "macos") {
+            eframe::HardwareAcceleration::Off
+        } else {
+            eframe::HardwareAcceleration::Preferred
+        }
+    }
     pub(crate) fn activate(self) {
         CURRENT.with(|c| c.set(self))
     }
     pub(super) fn input_limit(self) -> u64 {
         self.input_mib.clamp(1, 32).into()
     }
+    pub(super) fn texture_pixels(self) -> usize {
+        usize::from(self.texture_mib.clamp(4, 32)) * 1024 * 1024 / 4
+    }
+    pub(super) fn frame_limit(self) -> usize {
+        usize::from(self.frame_mib.clamp(4, 32)) * 1024 * 1024
+    }
     pub(super) fn raster_limit(self) -> u64 {
         u64::from(self.raster_mib.clamp(8, 160)) * 1024 * 1024
     }
 
     pub fn draw(&mut self, ui: &mut Ui) -> bool {
+        ui.scope(|ui| {
+            chrome::configure(ui);
+            self.draw_groups(ui)
+        })
+        .inner
+    }
+    fn draw_groups(&mut self, ui: &mut Ui) -> bool {
         let old = *self;
+        ui.collapsing("General",|ui|{
+            ui.checkbox(&mut self.changes_only, "Show changed properties only");
+            ui.checkbox(
+                &mut self.compact,
+                "Collapse properties below visual previews",
+            );
+            ui.weak("New previews use these preferences. Choose Details in an open preview to show the property table.");
+        });
         ui.collapsing("Performance and local files",|ui|{
             ui.add(egui::Slider::new(&mut self.input_mib,1..=32).text("Preview input MiB per side"));
             ui.add(egui::Slider::new(&mut self.raster_mib,8..=160).text("Raster decoder MiB"));
+            ui.add(egui::Slider::new(&mut self.frame_mib,4..=32).text("Decoded frames MiB per side"));
+            ui.add(egui::Slider::new(&mut self.texture_mib,4..=32).text("RGBA texture MiB each")).on_hover_text("Limits each new image, frame and difference texture. The GPU can hold several textures during comparison.");
+            if cfg!(target_os="macos"){
+                ui.weak("Graphics acceleration is managed by macOS.");
+            }else{
+                ui.checkbox(&mut self.software_graphics,"Request software graphics after restart").on_hover_text("Applies to the whole window. Requires a software OpenGL driver. Launch Ilmek with --automatic-graphics to bypass this setting.");
+            }
+            ui.checkbox(&mut self.skip_analysis,"Skip additional model analysis").on_hover_text("Skip connected parts, triangle comparisons, distance maps and solid mesh thumbnails for new previews");
             ui.add(egui::Slider::new(&mut self.cache_percent,0..=100).text("Worker cache %"));
-            ui.weak("100% allows up to 59 MiB of estimated cache entries. Zero disables reuse. Limits apply on the next request, excluding active views and GPU textures.");
+            ui.weak("100% allows up to 83 MiB of estimated cache entries per worker. Zero disables reuse. Limits apply on the next request, excluding active views and GPU textures.");
             ui.checkbox(&mut self.no_thumbnails,"Skip gallery and revision thumbnails");
             ui.checkbox(&mut self.pointer_only,"Show Git LFS pointers without reading local objects");
-            ui.weak("Preview never downloads Git LFS objects.");
+            assets::lfs::settings(ui);
+            ui.weak("Downloads require a direct HTTPS link and an explicit action in Preview.");
         });
         ui.collapsing("Documents and data", |ui| {
             ui.add(
@@ -96,14 +143,37 @@ impl Options {
             );
             ui.checkbox(&mut self.tree_open, "Open JSON tree initially");
         });
-        ui.collapsing("Optional components",|ui|{
-            for (label,enabled,feature) in [("PDF page rendering",cfg!(feature="pdf-preview"),"pdf-preview"),("Audio playback and compressed waveforms",cfg!(feature="audio-output"),"audio-output")]{
-                ui.label(format!("{label} · {} · {feature}",if enabled{"Included"}else{"Unavailable"}));
+        ui.collapsing("Optional components", |ui| {
+            for (label, enabled, feature) in [
+                ("FreeCAD, 3DS, FITS, PFM and Unity packages", cfg!(feature="studio-preview"), "studio-preview"),
+                ("Theora and MPEG-2 intra pictures", cfg!(feature="video-preview"), "video-preview"),
+                ("LAZ point samples", cfg!(feature="laz-preview"), "laz-preview"),
+                ("PDF page rendering", cfg!(feature="pdf-preview"), "pdf-preview"),
+                ("Audio playback and compressed waveforms", cfg!(feature="audio-output"), "audio-output"),
+            ] {
+                ui.label(label);
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong(if enabled {"Included"} else {"Unavailable"});
+                    if ui.small_button(feature).on_hover_text("Copy Cargo feature name").clicked(){
+                        ui.ctx().copy_text(feature.into());
+                    }
+                });
+                ui.separator();
             }
-            ui.weak("These components are selected at build time. Rebuild with or without the corresponding Cargo feature. No runtime downloads.");
+            ui.label(if cfg!(target_os="macos"){"AVIF, HEIC and HEIF use system ImageIO when available."}else{"AVIF, HEIC and HEIF show metadata only."});
+            ui.label("Select a feature name to copy it. Rebuild with the chosen Cargo features to change support.");
+            ui.collapsing("Requirements and licensing",|ui|{
+                ui.label("Rodio playback requires an audio device and a compiled codec. Linux builds need ALSA. Hayro PDF previews may lack fallback fonts.");
+                ui.label("Local previews work offline. Review the packaged viewer notices and codec licenses before redistribution.");
+            });
         });
         ui.collapsing("Layout and playback", |ui| {
             for (label, value, choices) in [
+                (
+                    "Split orientation",
+                    &mut self.split_direction,
+                    &["Automatic", "Side by side", "Stacked"][..],
+                ),
                 (
                     "Image comparison",
                     &mut self.layout,
@@ -155,11 +225,6 @@ impl Options {
                         });
                 });
             }
-            ui.checkbox(&mut self.changes_only, "Show changed properties only");
-            ui.checkbox(
-                &mut self.compact,
-                "Collapse properties below visual previews",
-            );
             ui.checkbox(&mut self.once, "Play animations once");
             ui.checkbox(&mut self.by_index, "Match animations by frame number");
             ui.checkbox(&mut self.autoplay, "Autoplay animations");
@@ -192,10 +257,33 @@ fn legacy_document_preferences() {
     let mut prefs: Options = serde_json::from_str(r#"{"volume":35}"#).unwrap();
     assert_eq!(prefs.document_percent, 100);
     assert_eq!(prefs.environment, 0);
+    assert_eq!(prefs.texture_pixels(), 8 * 1024 * 1024);
+    prefs.texture_mib = 0;
+    assert_eq!(prefs.texture_pixels(), 1024 * 1024);
+    assert_eq!(prefs.frame_limit(), 32 * 1024 * 1024);
+    assert_eq!(prefs.split_direction, 0);
+    assert!(!prefs.skip_analysis);
     prefs.tree_open = true;
     prefs.hide_outputs = true;
     assert_eq!(
         serde_json::from_str::<Options>(&serde_json::to_string(&prefs).unwrap()).unwrap(),
         prefs
     );
+}
+
+#[test]
+fn graphics_setting_has_a_startup_escape() {
+    use eframe::HardwareAcceleration::{Off, Preferred};
+    let mut options: Options = serde_json::from_str("{}").unwrap();
+    assert_eq!(options.acceleration(false), Preferred);
+    options.software_graphics = true;
+    assert_eq!(
+        options.acceleration(false),
+        if cfg!(target_os = "macos") {
+            Preferred
+        } else {
+            Off
+        }
+    );
+    assert_eq!(options.acceleration(true), Preferred);
 }

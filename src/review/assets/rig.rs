@@ -19,6 +19,37 @@ pub(super) struct Rig {
     bones: Vec<Bone>,
     clips: BTreeMap<String, Vec<Track>>,
     order: Vec<usize>,
+    skins: BTreeMap<String, Skin>,
+}
+#[derive(Default)]
+struct Skin {
+    joints: BTreeSet<usize>,
+    bind: BTreeMap<usize, [f32; 3]>,
+    attachments: Vec<(usize, String, [f32; 3])>,
+}
+
+// Solve the affine inverse bind transform at the joint origin.
+fn bind_origin(bytes: &[u8]) -> Option<[f32; 3]> {
+    if bytes.len() != 64 {
+        return None;
+    }
+    let m: [f64; 16] = std::array::from_fn(|i| {
+        f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as f64
+    });
+    if !m.iter().all(|x| x.is_finite()) || [m[3], m[7], m[11], m[15]] != [0., 0., 0., 1.] {
+        return None;
+    }
+    let det = |a: usize, b: usize, c: usize| {
+        m[a] * (m[b + 1] * m[c + 2] - m[b + 2] * m[c + 1])
+            - m[b] * (m[a + 1] * m[c + 2] - m[a + 2] * m[c + 1])
+            + m[c] * (m[a + 1] * m[b + 2] - m[a + 2] * m[b + 1])
+    };
+    let d = det(0, 4, 8);
+    if d.abs() < 1e-15 {
+        return None;
+    }
+    let p = [det(12, 4, 8), det(0, 12, 8), det(0, 4, 12)].map(|x| (-x / d) as f32);
+    p.iter().all(|v| v.abs() <= 1e9).then_some(p)
 }
 fn number(v: &Value) -> f32 {
     (v.as_f64().unwrap_or_default() as f32).clamp(-1e6, 1e6)
@@ -49,6 +80,35 @@ fn planar(v: &Value) -> Option<Rig> {
         }
     }
     let mut rig = Rig::default();
+    let slots = list(&root["slots"])
+        .iter()
+        .take(512)
+        .filter_map(|s| Some((string(&s["name"])?, *ids.get(s["bone"].as_str()?)?)))
+        .collect::<BTreeMap<_, _>>();
+    for entry in list(&root["skins"]).iter().take(32) {
+        let (Some(name), Some(groups)) = (string(&entry["name"]), entry["attachments"].as_object())
+        else {
+            continue;
+        };
+        let mut skin = Skin::default();
+        for (slot, attachments) in groups.iter().take(256) {
+            let Some(&joint) = slots.get(slot) else {
+                continue;
+            };
+            if let Some(map) = attachments.as_object() {
+                for (label, obj) in map.iter().take(256 - skin.attachments.len()) {
+                    if label.len() <= 120 {
+                        skin.attachments.push((
+                            joint,
+                            format!("{slot} / {label}"),
+                            [number(&obj["x"]), number(&obj["y"]), 0.],
+                        ));
+                    }
+                }
+            }
+        }
+        rig.skins.insert(name, skin);
+    }
     for b in bones {
         let t = if dragon { &b["transform"] } else { b };
         let parent = if b["parent"].is_null() {
@@ -162,6 +222,31 @@ fn gltf_rig(v: &Value, data: &[u8]) -> Option<Rig> {
         return None;
     }
     let mut rig = Rig::default();
+    for (i, s) in list(&v["skins"]).iter().take(32).enumerate() {
+        let name = string(&s["name"]).unwrap_or_else(|| format!("Skin {i}"));
+        let joints = list(&s["joints"]);
+        if joints.is_empty() || joints.len() > nodes.len() {
+            continue;
+        }
+        let matrices = gltf::Access::new(v, data, &s["inverseBindMatrices"], 5);
+        let mut skin = Skin::default();
+        for (k, id) in joints.iter().enumerate() {
+            let Some(j) = id.as_u64().filter(|&n| n < nodes.len() as u64) else {
+                continue;
+            };
+            skin.joints.insert(j as usize);
+            if let Some(origin) = matrices
+                .as_ref()
+                .and_then(|a| a.at(k))
+                .and_then(bind_origin)
+            {
+                skin.bind.insert(j as usize, origin);
+            }
+        }
+        if skin.joints.len() == joints.len() {
+            rig.skins.insert(name, skin);
+        }
+    }
     for (i, n) in nodes.iter().enumerate() {
         let mut rest = json!({});
         for key in ["matrix", "translation", "rotation", "scale"] {
@@ -240,13 +325,16 @@ pub(super) fn read(
     ext: &str,
     f: &mut Fields,
 ) -> Option<Rig> {
+    if ext == "bvh" {
+        return bvh(std::str::from_utf8(data).ok()?, f);
+    }
     let (v, bin) = if ext == "glb" {
         gltf::container(data)?
     } else {
         if data.len() > 2 * 1024 * 1024 {
             return None;
         }
-        (serde_json::from_slice::<Value>(data).ok()?, &[][..])
+        (bounded::json(data)?, &[][..])
     };
     let rig = if ext == "json" {
         if !v["armature"].is_array() && !v["skeleton"].is_object() && !v["animations"].is_object() {
@@ -378,6 +466,9 @@ impl Track {
 
 #[derive(Default)]
 pub(super) struct View {
+    skin: Option<String>,
+    bind: bool,
+    hidden: BTreeSet<String>,
     clip: Option<String>,
     time: f32,
     last: f64,
@@ -387,84 +478,148 @@ pub(super) struct View {
     yaw: f32,
 }
 impl View {
-    pub(super) fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
         let rigs = sides.each_ref().map(|s| s.rig.as_deref());
         if rigs.iter().all(Option::is_none) {
             return;
         }
         ui.collapsing("Joint motion", |ui| {
-            ui.weak("Joint transforms only · no mesh deformation, constraints or attachments");
-            let names = rigs
-                .iter()
-                .flatten()
-                .flat_map(|r| r.clips.keys())
-                .collect::<BTreeSet<_>>();
-            let old = self.clip.clone();
-            egui::ComboBox::from_id_salt("joint clips")
-                .selected_text(self.clip.as_deref().unwrap_or("Rest pose"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.clip, None, "Rest pose");
-                    for name in names {
-                        ui.selectable_value(&mut self.clip, Some(name.clone()), name.as_str());
+            ui.weak(
+                "Joint transforms and attachment anchors only · no mesh deformation or constraints",
+            );
+            chrome::heading(tools, "Joint motion");
+            {
+                let ui = &mut *tools;
+                let skins = rigs
+                    .iter()
+                    .flatten()
+                    .flat_map(|r| r.skins.keys())
+                    .collect::<BTreeSet<_>>();
+                if !skins.is_empty() {
+                    let prev = self.skin.clone();
+                    chrome::combo(ui, "joint skins")
+                        .selected_text(self.skin.as_deref().unwrap_or("All joints"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.skin, None, "All joints");
+                            for s in skins {
+                                ui.selectable_value(&mut self.skin, Some(s.clone()), s);
+                            }
+                        });
+                    if self.skin != prev {
+                        self.bind = false;
+                        self.hidden.clear();
                     }
-                });
-            if old != self.clip {
-                self.time = 0.;
-                self.playing = false
-            }
-            let now = ui.input(|i| i.time);
-            let duration = rigs
-                .iter()
-                .flatten()
-                .filter_map(|r| r.clips.get(self.clip.as_ref()?))
-                .flatten()
-                .filter_map(|tr| tr.keys.last().map(|v| v.0))
-                .fold(0., f32::max);
-            if duration > 0. {
-                let speed = [1., 0.5, 0.25, 2.][self.speed];
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button(if self.playing { "Pause" } else { "Play" })
-                        .clicked()
+                    let selected = rigs
+                        .iter()
+                        .flatten()
+                        .filter_map(|r| r.skins.get(self.skin.as_ref()?))
+                        .collect::<Vec<_>>();
+                    if selected
+                        .iter()
+                        .any(|s| !s.bind.is_empty() && s.bind.len() == s.joints.len())
                     {
-                        if self.time >= duration {
-                            self.time = 0.
-                        }
-                        self.playing = !self.playing;
-                        self.last = now;
+                        ui.checkbox(&mut self.bind, "Bind pose");
                     }
-                    for (name, d) in [("−1 frame", -1.), ("+1 frame", 1.)] {
-                        if ui
-                            .small_button(name)
-                            .on_hover_text("Step 1/30 second")
-                            .clicked()
-                        {
-                            self.playing = false;
-                            self.time = (self.time + d / 30.).clamp(0., duration);
-                        }
+                    let markers = selected
+                        .iter()
+                        .flat_map(|s| s.attachments.iter().map(|a| &a.1))
+                        .collect::<BTreeSet<_>>();
+                    if !markers.is_empty() {
+                        ui.collapsing("Attachment anchors", |ui| {
+                            ScrollArea::vertical().max_height(130.).show(ui, |ui| {
+                                for name in markers {
+                                    let mut visible = !self.hidden.contains(name);
+                                    if ui.checkbox(&mut visible, name).changed() {
+                                        if visible {
+                                            self.hidden.remove(name);
+                                        } else {
+                                            self.hidden.insert(name.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     }
-                    if ui.small_button(format!("{speed}×")).clicked() {
-                        self.speed = (self.speed + 1) % 4;
-                    }
-                    ui.checkbox(&mut self.once, "Once");
-                    ui.add(egui::Slider::new(&mut self.time, 0.0..=duration).suffix(" s"));
-                });
-                if self.playing {
-                    self.time += (now - self.last).clamp(0., 0.1) as f32 * speed;
-                    if self.time >= duration {
-                        if self.once {
-                            self.playing = false;
-                            self.time = duration
-                        } else {
-                            self.time %= duration
-                        }
-                    }
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(16));
                 }
+                if self.bind {
+                    self.playing = false;
+                    self.clip = None;
+                }
+                ui.add_enabled_ui(!self.bind, |ui| {
+                    let names = rigs
+                        .iter()
+                        .flatten()
+                        .flat_map(|r| r.clips.keys())
+                        .collect::<BTreeSet<_>>();
+                    let old = self.clip.clone();
+                    chrome::combo(ui, "joint clips")
+                        .selected_text(self.clip.as_deref().unwrap_or("Rest pose"))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.clip, None, "Rest pose");
+                            for name in names {
+                                ui.selectable_value(
+                                    &mut self.clip,
+                                    Some(name.clone()),
+                                    name.as_str(),
+                                );
+                            }
+                        });
+                    if old != self.clip {
+                        self.time = 0.;
+                        self.playing = false
+                    }
+                    let now = ui.input(|i| i.time);
+                    let duration = rigs
+                        .iter()
+                        .flatten()
+                        .filter_map(|r| r.clips.get(self.clip.as_ref()?))
+                        .flatten()
+                        .filter_map(|tr| tr.keys.last().map(|v| v.0))
+                        .fold(0., f32::max);
+                    if duration > 0. {
+                        let speed = [1., 0.5, 0.25, 2.][self.speed];
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(if self.playing { "Pause" } else { "Play" })
+                                .clicked()
+                            {
+                                if self.time >= duration {
+                                    self.time = 0.
+                                }
+                                self.playing = !self.playing;
+                                self.last = now;
+                            }
+                            for (name, d) in [("−1 frame", -1.), ("+1 frame", 1.)] {
+                                if ui.button(name).on_hover_text("Step 1/30 second").clicked() {
+                                    self.playing = false;
+                                    self.time = (self.time + d / 30.).clamp(0., duration);
+                                }
+                            }
+                            if ui.button(format!("{speed}×")).clicked() {
+                                self.speed = (self.speed + 1) % 4;
+                            }
+                            ui.checkbox(&mut self.once, "Once");
+                            ui.add(egui::Slider::new(&mut self.time, 0.0..=duration).suffix(" s"))
+                                .named("Joint animation position in seconds");
+                        });
+                        if self.playing {
+                            self.time += (now - self.last).clamp(0., 0.1) as f32 * speed;
+                            if self.time >= duration {
+                                if self.once {
+                                    self.playing = false;
+                                    self.time = duration
+                                } else {
+                                    self.time %= duration
+                                }
+                            }
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                    }
+                    self.last = now;
+                });
+                ui.add(egui::Slider::new(&mut self.yaw, -180.0..=180.).text("Orbit °"));
             }
-            self.last = now;
-            ui.add(egui::Slider::new(&mut self.yaw, -180.0..=180.).text("Orbit °"));
             let (sn, cs) = self.yaw.to_radians().sin_cos();
             let project = |[x, y, z]: [f32; 3]| egui::vec2(x * cs + z * sn, -y);
             let mut bounds = egui::Rect::NOTHING;
@@ -475,7 +630,47 @@ impl View {
                         return lines;
                     }
                     if let Some(world) = r.pose(self.clip.as_deref(), self.time) {
+                        let skin = self.skin.as_ref().and_then(|s| r.skins.get(s));
+                        if self.skin.is_some() && skin.is_none() {
+                            return lines;
+                        }
+                        if let Some(s) = skin {
+                            if self.bind {
+                                if s.bind.len() != s.joints.len() {
+                                    return lines;
+                                }
+                                for (&j, &pos) in &s.bind {
+                                    let a = project(pos);
+                                    let tip = r.bones[j]
+                                        .parent
+                                        .and_then(|p| s.bind.get(&p))
+                                        .copied()
+                                        .map(project)
+                                        .unwrap_or(a);
+                                    bounds.extend_with(a.to_pos2());
+                                    lines.push((a, tip, &r.bones[j].name, false));
+                                }
+                                return lines;
+                            }
+                            for (joint, label, offset) in &s.attachments {
+                                if self.hidden.contains(label) {
+                                    continue;
+                                }
+                                let a = project(scene::apply(&world[*joint], *offset));
+                                bounds.extend_with(a.to_pos2());
+                                lines.push((
+                                    a,
+                                    project(scene::apply(&world[*joint], [0.; 3])),
+                                    label,
+                                    true,
+                                ));
+                            }
+                        }
                         for (j, b) in r.bones.iter().enumerate() {
+                            if skin.is_some_and(|s| !s.joints.is_empty() && !s.joints.contains(&j))
+                            {
+                                continue;
+                            }
                             let a = project(scene::apply(&world[j], [0.; 3]));
                             let tip = if b.length > 0. {
                                 project(scene::apply(&world[j], [b.length, 0., 0.]))
@@ -486,36 +681,37 @@ impl View {
                             };
                             bounds.extend_with(a.to_pos2());
                             bounds.extend_with(tip.to_pos2());
-                            lines.push((a, tip, &b.name))
+                            lines.push((a, tip, &b.name, false))
                         }
                     }
                 }
                 lines
             });
-            ui.columns(2, |cols| {
-                for (i, col) in cols.iter_mut().enumerate() {
-                    col.strong(["Before", "After"][i]);
-                    if lines[i].is_empty() {
-                        col.weak("Unavailable clip or pose");
-                        continue;
-                    }
-                    let (r, response) = col.allocate_exact_size(
-                        egui::vec2(col.available_width(), 220.),
-                        egui::Sense::hover(),
-                    );
-                    let scale = 0.87
-                        * (r.width() / bounds.width().max(0.01))
-                            .min(r.height() / bounds.height().max(0.01));
-                    let screen =
-                        |p: egui::Vec2| r.center() + (p - bounds.center().to_vec2()) * scale;
-                    let painter = col.painter_at(r);
-                    for &(a, b, name) in &lines[i] {
-                        let p = screen(a);
-                        painter.line_segment([p, screen(b)], (2., interface::accent(col)));
+            comparison(ui, only_present(rigs.map(|r| r.is_some())), |col, i| {
+                col.strong(["Before", "After"][i]);
+                if lines[i].is_empty() {
+                    col.weak("Unavailable skin, clip or pose");
+                    return;
+                }
+                let (r, response) = col.allocate_exact_size(
+                    egui::vec2(col.available_width(), 220.),
+                    egui::Sense::hover(),
+                );
+                let scale = 0.87
+                    * (r.width() / bounds.width().max(0.01))
+                        .min(r.height() / bounds.height().max(0.01));
+                let screen = |p: egui::Vec2| r.center() + (p - bounds.center().to_vec2()) * scale;
+                let painter = col.painter_at(r);
+                for &(a, b, name, marker) in &lines[i] {
+                    let p = screen(a);
+                    painter.line_segment([p, screen(b)], (2., interface::accent(col)));
+                    if marker {
+                        painter.circle_stroke(p, 6., (2., col.visuals().text_color()));
+                    } else {
                         painter.circle_filled(p, 3., col.visuals().text_color());
-                        if response.hover_pos().is_some_and(|h| h.distance(p) < 6.) {
-                            response.clone().on_hover_text(name.as_str());
-                        }
+                    }
+                    if response.hover_pos().is_some_and(|h| h.distance(p) < 6.) {
+                        response.clone().on_hover_text(name.as_str());
                     }
                 }
             });
@@ -548,4 +744,174 @@ fn gltf_keyframe_offsets() {
         .unwrap();
     assert_eq!(r.pose(Some("Clip 0"), 0.5).unwrap()[0][3][0], 2.);
     assert!(gltf_rig(&d, &bytes[..31]).is_none());
+}
+
+#[test]
+fn skin_anchor_and_bind_origins() {
+    let rig=planar(&json!({"bones":[{"name":"arm"}],"slots":[{"name":"hand","bone":"arm"}],"skins":[{"name":"summer","attachments":{"hand":{"glove":{"x":3}}}}]})).unwrap();
+    assert_eq!(
+        rig.skins["summer"].attachments[0],
+        (0, "hand / glove".into(), [3., 0., 0.])
+    );
+    let bytes = [
+        2f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 4., -1., 0., 1.,
+    ]
+    .map(f32::to_le_bytes)
+    .concat();
+    assert_eq!(bind_origin(&bytes), Some([-2., 1., 0.]));
+    assert!(bind_origin(&[0; 64]).is_none());
+}
+
+fn bvh(text: &str, f: &mut Fields) -> Option<Rig> {
+    if text.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut words = text.split_whitespace();
+    let scalar = |s: &str| s.parse::<f32>().ok().filter(|n| n.abs() <= 1e6);
+    if words.next()? != "HIERARCHY" {
+        return None;
+    }
+    let mut rig = Rig::default();
+    let mut parents = vec![];
+    let mut channels = vec![];
+    let mut offsets = vec![];
+    loop {
+        let token = words.next()?;
+        if token == "}" {
+            parents.pop()?;
+            continue;
+        }
+        if token == "MOTION" && parents.is_empty() && !channels.is_empty() {
+            break;
+        }
+        if channels.len() >= 128 || parents.len() > 64 {
+            return None;
+        }
+        let end = token == "End";
+        let name = words.next()?;
+        if name.len() > 96
+            || !matches!(token, "ROOT" | "JOINT" | "End")
+            || (token == "ROOT") != parents.is_empty()
+            || words.next()? != "{"
+            || words.next()? != "OFFSET"
+        {
+            return None;
+        }
+        let offset = [
+            scalar(words.next()?)?,
+            scalar(words.next()?)?,
+            scalar(words.next()?)?,
+        ];
+        let mut order = vec![];
+        if !end {
+            if words.next()? != "CHANNELS" {
+                return None;
+            }
+            let n = words.next()?.parse::<usize>().ok()?;
+            if n > 6 {
+                return None;
+            }
+            for _ in 0..n {
+                let key = words.next()?;
+                let axis = [
+                    "Xposition",
+                    "Yposition",
+                    "Zposition",
+                    "Xrotation",
+                    "Yrotation",
+                    "Zrotation",
+                ]
+                .iter()
+                .position(|&s| s == key)?;
+                if order.contains(&axis) {
+                    return None;
+                }
+                order.push(axis);
+            }
+        }
+        let bone = Bone {
+            name: if end {
+                format!("End {}", channels.len())
+            } else {
+                name.into()
+            },
+            parent: parents.last().copied(),
+            rest: json!({"translation":offset}),
+            length: 0.,
+        };
+        parents.push(channels.len());
+        rig.bones.push(bone);
+        offsets.push(offset);
+        channels.push(order);
+    }
+    if words.next()? != "Frames:" {
+        return None;
+    }
+    let count = words.next()?.parse::<usize>().ok()?;
+    if count == 0
+        || count.checked_mul(channels.len())? > 32768
+        || words.next()? != "Frame"
+        || words.next()? != "Time:"
+    {
+        return None;
+    }
+    let dt = scalar(words.next()?)?;
+    if !(0.0001..=60.).contains(&dt) {
+        return None;
+    }
+    let mut tracks = vec![];
+    for bone in 0..channels.len() {
+        for path in ["translation", "rotation"] {
+            tracks.push(Track {
+                bone,
+                path,
+                step: false,
+                keys: Vec::with_capacity(count),
+            });
+        }
+    }
+    for i in 0..count {
+        let t = i as f32 * dt;
+        for (j, order) in channels.iter().enumerate() {
+            let [x, y, z] = offsets[j];
+            let mut p = [x, y, z, 0.];
+            let mut q = [0., 0., 0., 1.];
+            for &axis in order {
+                let v = scalar(words.next()?)?;
+                if axis < 3 {
+                    p[axis] += v;
+                    continue;
+                }
+                let (s, c) = (v.to_radians() * 0.5).sin_cos();
+                let [x, y, z, w] = q;
+                let delta = match axis {
+                    3 => [w, z, -y, -x],
+                    4 => [-z, w, x, -y],
+                    _ => [y, -x, w, -z],
+                };
+                q = std::array::from_fn(|k| q[k] * c + delta[k] * s);
+            }
+            tracks[j * 2].keys.push((t, p));
+            tracks[j * 2 + 1].keys.push((t, q));
+        }
+    }
+    if words.next().is_some() {
+        return None;
+    }
+    rig.clips.insert("Motion".into(), tracks);
+    field(f, "Motion capture frames", &count.to_string());
+    field(f, "Frame time", &format!("{dt} s"));
+    rig.validate(f)
+}
+#[test]
+fn motion_capture_rotates_end_sites() {
+    let text="HIERARCHY ROOT Root { OFFSET 0 0 0 CHANNELS 1 Zrotation End Site { OFFSET 2 0 0 } } MOTION Frames: 2 Frame Time: 0.5 0 90";
+    let rig = bvh(text, &mut Fields::new()).unwrap();
+    let pose = rig.pose(Some("Motion"), 0.5).unwrap();
+    assert!((pose[1][3][1] - 2.).abs() < 0.001);
+    assert!(bvh(
+        &text.replace("Frames: 2", "Frames: 999999"),
+        &mut Fields::new()
+    )
+    .is_none());
 }

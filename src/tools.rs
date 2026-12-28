@@ -47,6 +47,7 @@ pub struct Extra {
     pub source: PathBuf,
     pub find: String,
     pub selected: String,
+    pub(crate) jump: Option<(PathBuf, String)>,
     detail: review::HistoryLoad<review::Commit>,
     pub(crate) expanded: bool,
     pub login: String,
@@ -345,59 +346,188 @@ impl Dashboard {
         );
     }
     pub fn graph(&mut self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
+            review::chrome::configure(ui);
+            self.history_workspace(ui);
+        });
+    }
+    fn history_workspace(&mut self, ui: &mut egui::Ui) {
+        let p = self.desk.paths[0].clone();
+        if self.extra.source != p
+            || self.extra.jump.is_some()
+            || !matches!(self.extra.detail, review::HistoryLoad::Ready(Ok(_)))
+        {
+            self.extra.expanded = false;
+        }
+        let width = ui.available_width();
+        let height = (ui.available_height() - if self.extra.expanded { 0. } else { 40. }).max(380.);
+        let wide = width >= 720.;
+        let layout = if wide {
+            egui::Layout::left_to_right(egui::Align::Min)
+        } else {
+            egui::Layout::top_down(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
+            if !self.extra.expanded {
+                let size = if wide {
+                    egui::vec2((width * 0.26).clamp(250., 350.), height)
+                } else {
+                    egui::vec2(width, 258.)
+                };
+                ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(size.x);
+                    egui::Frame::group(ui.style())
+                        .fill(ui.visuals().faint_bg_color)
+                        .inner_margin(9)
+                        .corner_radius(8)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            review::chrome::configure(ui);
+                            if wide || width < 500. {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("history-sidebar")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        self.history_commits(ui);
+                                        if !self.extra.selected.is_empty() {
+                                            ui.separator();
+                                            self.history_files(ui);
+                                        }
+                                    });
+                            } else {
+                                ui.columns(2, |cols| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("history-graph")
+                                        .auto_shrink([false, false])
+                                        .show(&mut cols[0], |ui| self.history_commits(ui));
+                                    if !self.extra.selected.is_empty() {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("history-files")
+                                            .auto_shrink([false, false])
+                                            .show(&mut cols[1], |ui| self.history_files(ui));
+                                    }
+                                });
+                            }
+                        });
+                });
+            }
+            let e = &mut self.extra;
+            if e.selected.is_empty() {
+                return;
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(
+                    ui.available_width(),
+                    if wide || e.expanded {
+                        height
+                    } else {
+                        (height - 268.).max(350.)
+                    },
+                ),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    if !e.expanded {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(&e.selected[..8]);
+                            if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
+                                match output(
+                                    &p,
+                                    &[
+                                        "show",
+                                        "--no-color",
+                                        "--no-ext-diff",
+                                        "--no-textconv",
+                                        &e.selected,
+                                    ],
+                                ) {
+                                    Ok(text) => self.assistant.prepare(&p, false, text),
+                                    Err(e) => self.error = e,
+                                }
+                            }
+                            ui.menu_button("Commit actions", |ui| {
+                                if ui.button("Copy SHA").clicked() {
+                                    ui.close_menu();
+                                    ui.ctx().copy_text(e.selected.clone());
+                                }
+                                if ui.button("Use revision in action").clicked() {
+                                    e.expanded = false;
+                                    self.pane.extra = true;
+                                    ui.close_menu();
+                                    self.desk.use_revision(e.selected.clone())
+                                }
+                            });
+                            if let Some(node) = e.graph.iter().find(|n| n.hash == e.selected) {
+                                let info =
+                                    format!("{} · {}  {}", node.author, node.date, node.refs);
+                                ui.add(egui::Label::new(RichText::new(&info).weak()).truncate())
+                                    .on_hover_text(info);
+                            }
+                        });
+                    }
+                    if let review::HistoryLoad::Ready(Ok(commit)) = &mut e.detail {
+                        commit.show(ui, &p, &mut self.pane.mode, &mut e.expanded);
+                    }
+                },
+            );
+        });
+    }
+    fn history_commits(&mut self, ui: &mut egui::Ui) {
         let p = self.desk.paths[0].clone();
         let e = &mut self.extra;
         let mut reload = e.source != p;
         let mut more = false;
-        ui.horizontal_wrapped(|ui| {
+        ui.vertical(|ui| {
             let search = ui.add(
-                egui::TextEdit::singleline(&mut e.find)
-                    .desired_width(185.)
+                review::chrome::field(&mut e.find)
+                    .desired_width(f32::INFINITY)
                     .hint_text("Search commit messages"),
             );
             reload |= search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let filters = [&e.author, &e.since, &e.branch]
-                .iter()
-                .filter(|value| !value.is_empty())
-                .count();
-            ui.menu_button(
-                if filters == 0 {
-                    "Filters".into()
-                } else {
-                    format!("Filters ({filters})")
-                },
-                |ui| {
-                    for (value, hint) in [
-                        (&mut e.author, "Author"),
-                        (&mut e.since, "Since YYYY-MM-DD"),
-                        (&mut e.branch, "Branch or all refs"),
-                    ] {
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .desired_width(200.)
-                                .hint_text(hint),
-                        );
-                    }
-                    if ui.button("Apply filters").clicked() {
-                        reload = true;
-                        ui.close_menu();
-                    }
-                },
-            );
-            reload |= ui.button("Search").clicked();
-            if (filters > 0 || !e.find.is_empty() || e.graph_filtered)
-                && ui.small_button("Clear filters").clicked()
-            {
-                e.find.clear();
-                e.branch.clear();
-                e.author.clear();
-                e.since.clear();
-                reload = true;
-            }
-            if e.graph.len() >= 300 + e.depth && ui.button("Load older").clicked() {
-                more = true;
-                reload = true;
-            }
+            ui.horizontal_wrapped(|ui| {
+                let filters = [&e.author, &e.since, &e.branch]
+                    .iter()
+                    .filter(|value| !value.is_empty())
+                    .count();
+                ui.menu_button(
+                    if filters == 0 {
+                        "Filters".into()
+                    } else {
+                        format!("Filters ({filters})")
+                    },
+                    |ui| {
+                        for (value, hint) in [
+                            (&mut e.author, "Author"),
+                            (&mut e.since, "Since YYYY-MM-DD"),
+                            (&mut e.branch, "Branch or all refs"),
+                        ] {
+                            ui.add(
+                                egui::TextEdit::singleline(value)
+                                    .desired_width(200.)
+                                    .hint_text(hint),
+                            );
+                        }
+                        if ui.button("Apply filters").clicked() {
+                            reload = true;
+                            ui.close_menu();
+                        }
+                    },
+                );
+                reload |= ui.button("Search").clicked();
+                if (filters > 0 || !e.find.is_empty() || e.graph_filtered)
+                    && ui.button("Clear filters").clicked()
+                {
+                    e.find.clear();
+                    e.branch.clear();
+                    e.author.clear();
+                    e.since.clear();
+                    reload = true;
+                }
+                if e.graph.len() >= 300 + e.depth && ui.button("Load older").clicked() {
+                    more = true;
+                    reload = true;
+                }
+            });
         });
         if reload && self.rx.is_none() {
             e.depth = if more { e.depth + 300 } else { 0 };
@@ -443,7 +573,14 @@ impl Dashboard {
                 ));
             });
         }
-        if e.graph.is_empty() {
+        if let Some((root, hash)) = e.jump.take() {
+            if root == p {
+                e.selected = hash;
+                e.detail = Default::default();
+                e.expanded = false;
+            }
+        }
+        if e.graph.is_empty() && e.selected.is_empty() {
             if self.rx.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -461,97 +598,22 @@ impl Dashboard {
         if e.selected.is_empty() {
             e.selected = e.graph[0].hash.clone();
         }
-        let w = ui.available_width();
-        let wide = w >= 765.;
-        let layout = if wide {
-            egui::Layout::left_to_right(egui::Align::Min)
-        } else {
-            egui::Layout::top_down(egui::Align::Min)
-        };
-        let frame = egui::Frame::group(ui.style())
-            .fill(ui.visuals().faint_bg_color)
-            .corner_radius(8)
-            .inner_margin(10);
-        ui.with_layout(layout, |ui| {
-            if !e.expanded {
-                ui.vertical(|ui| {
-                    ui.set_width(if wide {
-                        (w * 0.36).clamp(270., 445.)
-                    } else {
-                        w
-                    });
-                    frame.show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.strong(format!("Commits · {}", e.graph.len()));
-                        let height = if wide {
-                            (ui.ctx().screen_rect().height() - 250.).max(260.)
-                        } else {
-                            158.
-                        };
-                        commit_list(ui, e, height);
-                    });
-                });
-            }
-            ui.vertical(|ui| {
-                ui.set_width(ui.available_width());
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.monospace(&e.selected[..8]);
-                        if self.settings.prefs.ai.enabled && ui.button("AI review").clicked() {
-                            match output(
-                                &p,
-                                &[
-                                    "show",
-                                    "--no-color",
-                                    "--no-ext-diff",
-                                    "--no-textconv",
-                                    &e.selected,
-                                ],
-                            ) {
-                                Ok(text) => self.assistant.prepare(&p, false, text),
-                                Err(e) => self.error = e,
-                            }
-                        }
-                        ui.menu_button("Commit actions", |ui| {
-                            if ui.button("Copy SHA").clicked() {
-                                ui.close_menu();
-                                ui.ctx().copy_text(e.selected.clone());
-                            }
-                            if ui.button("Use revision in action").clicked() {
-                                self.pane.extra = true;
-                                ui.close_menu();
-                                self.desk.use_revision(e.selected.clone())
-                            }
-                        });
-                    });
-                    if let Some(node) = e.graph.iter().find(|n| n.hash == e.selected) {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} · {}  {}",
-                                    node.author, node.date, node.refs
-                                ))
-                                .weak(),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&node.refs);
-                    }
-                    let path = p.clone();
-                    let hash = e.selected.clone();
-                    if let Some(commit) =
-                        e.detail.get(ui, move || review::Commit::load(&path, &hash))
-                    {
-                        commit.show(ui, &p, &mut self.pane.mode, &mut e.expanded);
-                    }
-                });
-            });
-        });
+        review::chrome::heading(ui, &format!("Commits · {}", e.graph.len()));
+        let height = (ui.available_height() * 0.40).clamp(108., 420.);
+        ui.scope(|ui| commit_list(ui, e, height));
+    }
+
+    fn history_files(&mut self, ui: &mut egui::Ui) {
+        let e = &mut self.extra;
+        let path = self.desk.paths[0].clone();
+        let hash = e.selected.clone();
+        if let Some(commit) = e.detail.get(ui, move || review::Commit::load(&path, &hash)) {
+            commit.file_list(ui, &self.desk.paths[0]);
+        }
     }
 }
 fn commit_list(ui: &mut egui::Ui, e: &mut Extra, height: f32) {
-    ui.spacing_mut().item_spacing.y = 4.;
+    ui.spacing_mut().item_spacing.y = 6.;
     let colors = [
         GREEN,
         Color32::LIGHT_BLUE,
@@ -564,11 +626,11 @@ fn commit_list(ui: &mut egui::Ui, e: &mut Extra, height: f32) {
     egui::ScrollArea::vertical()
         .id_salt("commits")
         .max_height(height)
-        .show_rows(ui, 46., e.graph.len(), |ui, range| {
+        .show_rows(ui, 52., e.graph.len(), |ui, range| {
             for idx in range {
                 let n = &e.graph[idx];
                 let (row, response) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 46.),
+                    egui::vec2(ui.available_width(), 52.),
                     egui::Sense::click(),
                 );
                 let selected = e.selected == n.hash;
@@ -591,7 +653,14 @@ fn commit_list(ui: &mut egui::Ui, e: &mut Extra, height: f32) {
                         },
                     );
                 }
-                let r = egui::Rect::from_min_size(row.min, egui::vec2(width, 46.));
+                let outline = if selected || response.has_focus() {
+                    egui::Stroke::new(1.5_f32, crate::interface::accent(ui))
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke
+                };
+                ui.painter()
+                    .rect_stroke(row, 6, outline, egui::StrokeKind::Inside);
+                let r = egui::Rect::from_min_size(row.min, egui::vec2(width, 52.));
                 let painter = ui
                     .painter()
                     .with_clip_rect(r.expand2(egui::vec2(0., ui.spacing().item_spacing.y)));
@@ -910,6 +979,72 @@ mod tests {
         fs::remove_file(&custom).unwrap();
         assert_eq!(gh_program([custom, standard.clone()]), standard);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn stacked_history_keeps_the_preview_above_the_file_list_and_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let run = |args: &[&str]| output(p, args).unwrap();
+        run(&["init"]);
+        fs::write(p.join("sample.txt"), "Sample").unwrap();
+        run(&["add", "sample.txt"]);
+        run(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "First draft",
+        ]);
+        let hash = run(&["rev-parse", "HEAD"]);
+        let mut app = Dashboard::default();
+        app.desk.page = "History".into();
+        app.desk.paths.push(p.to_owned());
+        app.extra.source = p.to_owned();
+        app.extra.selected = hash.clone();
+        app.extra.graph.push(Node {
+            hash: hash.clone(),
+            subject: "First draft".into(),
+            ..Default::default()
+        });
+        app.extra.detail = review::HistoryLoad::Ready(Ok(review::Commit::load(p, &hash).unwrap()));
+        let ctx = egui::Context::default();
+        for expanded in [false, true, false] {
+            app.extra.expanded = expanded;
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.desk_ui(ui));
+                },
+            );
+            let label = |name: &str| {
+                frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == name => Some(t.pos),
+                    _ => None,
+                })
+            };
+            let file = label("sample.txt").unwrap();
+            if expanded {
+                assert!(label("Show commits").is_some());
+                assert!(label("Changed files · 1").is_none());
+                assert!(label("Search commit messages").is_none());
+                assert!(file.x < 200.);
+            } else {
+                let commits = label("Commits · 1").unwrap();
+                let files = label("Changed files · 1").unwrap();
+                assert!(commits.y < files.y && (commits.x - files.x).abs() < 2.);
+                assert!(file.x > files.x + 200. && file.y < files.y);
+                assert!(label("Expand preview").is_some());
+            }
+        }
     }
     #[test]
     fn graph_merge() {

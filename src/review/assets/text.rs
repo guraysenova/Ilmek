@@ -88,7 +88,7 @@ pub(super) fn developer(text: &str, ext: &str, fields: &mut Fields) -> Option<Pl
             }
             "log" | "jsonl" | "ndjson" => {
                 let event = if ext != "log" {
-                    serde_json::from_str::<serde_json::Value>(s).ok()
+                    bounded::json(s.as_bytes())
                 } else {
                     None
                 };

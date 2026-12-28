@@ -97,7 +97,8 @@ pub(super) fn las(b: &[u8], fields: &mut Fields) -> Option<Plot> {
         return None;
     }
     let offset = long(b, 96)? as usize;
-    let format = *b.get(104)?;
+    let compressed = b[104] & 128 != 0;
+    let format = b[104] & 127;
     let len = u16::from_le_bytes(b.get(105..107)?.try_into().ok()?) as usize;
     if len < 12 || format > 10 || offset < 227 {
         return None;
@@ -106,32 +107,81 @@ pub(super) fn las(b: &[u8], fields: &mut Fields) -> Option<Plot> {
     if n == 0 && b[25] == 4 {
         n = usize::try_from(u64::from_le_bytes(b.get(247..255)?.try_into().ok()?)).ok()?
     }
-    if n == 0 || n > b.get(offset..)?.len() / len {
+    if n == 0 || (!compressed && n > b.get(offset..)?.len() / len) {
         return None;
     }
     let scales = [double(b, 131)?, double(b, 139)?, double(b, 147)?];
     let shift = [double(b, 155)?, double(b, 163)?, double(b, 171)?];
-    let mut points = vec![];
-    let mut origin = [0.; 3];
-    for i in (0..n).step_by(n.div_ceil(8192)) {
-        let mut pt = [0f32; 3];
-        for j in 0..3 {
-            let absolute =
-                (long(b, offset + i * len + j * 4)? as i32) as f64 * scales[j] + shift[j];
-            if i == 0 {
-                origin[j] = absolute
-            }
-            pt[j] = (absolute - origin[j]) as f32;
-        }
-        points.push(pt);
-    }
     field(fields, "Total points", &n.to_string());
-    field(fields, "Local origin", &format!("{origin:?}"));
+    let payload = b.get(offset..)?;
+    if compressed {
+        field(
+            fields,
+            "Point record type",
+            &format!("LAZ 1.{} · {format}", b[25]),
+        );
+        #[cfg(not(feature = "laz-preview"))]
+        {
+            field(
+                fields,
+                "LAZ preview",
+                "Point decoding requires the laz-preview feature",
+            );
+            return None;
+        }
+        #[cfg(feature = "laz-preview")]
+        {
+            let Some(records) = std::panic::catch_unwind(|| laz_sample(b, offset, format, len, n))
+                .ok()
+                .flatten()
+            else {
+                field(
+                    fields,
+                    "LAZ preview",
+                    "Requires fixed chunks and standard LASzip v2 point formats 0–3",
+                );
+                return None;
+            };
+            field(
+                fields,
+                "LAZ preview",
+                &format!("First chunk · {} sampled points", records.len() / len),
+            );
+            return coordinates(&records, len, records.len() / len, scales, shift, fields);
+        }
+    }
     field(
         fields,
         "Point record type",
         &format!("LAS 1.{} · {format}", b[25]),
     );
+    coordinates(payload, len, n, scales, shift, fields)
+}
+fn coordinates(
+    b: &[u8],
+    len: usize,
+    n: usize,
+    scales: [f64; 3],
+    shift: [f64; 3],
+    fields: &mut Fields,
+) -> Option<Plot> {
+    let mut points = vec![];
+    let mut origin = [0.; 3];
+    for i in (0..n).step_by(n.div_ceil(8192)) {
+        let mut pt = [0f32; 3];
+        for j in 0..3 {
+            let absolute = (long(b, i * len + j * 4)? as i32) as f64 * scales[j] + shift[j];
+            if i == 0 {
+                origin[j] = absolute
+            }
+            pt[j] = (absolute - origin[j]) as f32;
+            if !pt[j].is_finite() {
+                return None;
+            }
+        }
+        points.push(pt);
+    }
+    field(fields, "Local origin", &format!("{origin:?}"));
     Some(Plot::Points(points))
 }
 pub(super) fn pcd(text: &str, fields: &mut Fields) -> Option<Plot> {
@@ -295,4 +345,88 @@ fn elevation_samples() {
         &mut f,
     );
     assert_eq!(f["Elevation 0001"], "80");
+}
+
+// Avoid allocating a chunk index or layered buffers from untrusted record counts.
+#[cfg(feature = "laz-preview")]
+fn laz_sample(data: &[u8], offset: usize, format: u8, stride: usize, n: usize) -> Option<Vec<u8>> {
+    use laz::record::{RecordDecompressor, SequentialPointRecordDecompressor};
+    if format > 3 {
+        return None;
+    }
+    let start = usize::from(u16::from_le_bytes([data[94], data[95]]));
+    if start < 227 {
+        return None;
+    }
+    let mut directory = data.get(start..offset)?;
+    for _ in 0..long(data, 100)?.min(1024) {
+        let header = directory.get(..54)?;
+        let len = usize::from(u16::from_le_bytes([header[20], header[21]]));
+        let body = directory.get(54..54 + len)?;
+        directory = &directory[54 + len..];
+        if !header[2..18].starts_with(b"laszip encoded\0")
+            || header[18..20] != 22204u16.to_le_bytes()
+        {
+            continue;
+        }
+        if !(40..=52).contains(&len)
+            || body[..4] != [2, 0, 0, 0]
+            || body[32..34] != ((len - 34) / 6).to_le_bytes()[..2]
+            || len % 6 != 4
+        {
+            return None;
+        }
+        let vlr = laz::LazVlr::from_buffer(body).ok()?;
+        if vlr.uses_variable_size_chunks()
+            || vlr.items_size() != stride as u64
+            || *vlr.items()
+                != laz::LazItemRecordBuilder::default_for_point_format_id(format, 0).ok()?
+        {
+            return None;
+        }
+        let count = n.min(vlr.chunk_size() as usize).min(8192);
+        let mut decoder =
+            SequentialPointRecordDecompressor::new(data.get(offset.checked_add(8)?..)?);
+        decoder.set_fields_from(vlr.items()).ok()?;
+        let mut result = vec![0; stride.checked_mul(count)?];
+        decoder.decompress_many(&mut result).ok()?;
+        return Some(result);
+    }
+    None
+}
+
+#[cfg(all(test, feature = "laz-preview"))]
+#[test]
+fn compressed_las_uses_first_chunk_and_rejects_item_count() {
+    let vlr = laz::LazVlr::from_laz_items(
+        laz::LazItemRecordBuilder::default_for_point_format_id(0, 0).unwrap(),
+    );
+    let mut record = Vec::new();
+    vlr.write_to(&mut record).unwrap();
+    let mut data = vec![0; 227 + 54];
+    data[..4].copy_from_slice(b"LASF");
+    data[24..26].copy_from_slice(&[1, 2]);
+    data[94] = 227;
+    let offset = (data.len() + record.len()) as u32;
+    data[96..100].copy_from_slice(&offset.to_le_bytes());
+    data[100] = 1;
+    data[104] = 128;
+    data[105] = 20;
+    data[107] = 2;
+    data[131..139].copy_from_slice(&0.5f64.to_le_bytes());
+    data[229..243].copy_from_slice(b"laszip encoded");
+    data[245..247].copy_from_slice(&22204u16.to_le_bytes());
+    data[247] = record.len() as u8;
+    data.extend(record);
+    let mut points = [0; 40];
+    points[20] = 8;
+    let mut output = std::io::Cursor::new(Vec::new());
+    laz::compress_buffer(&mut output, &points, vlr).unwrap();
+    data.extend(output.into_inner());
+    let Plot::Points(pts) = las(&data, &mut Fields::new()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(pts[1][0], 4.);
+    data[281 + 32] = 255;
+    assert!(las(&data, &mut Fields::new()).is_none());
 }

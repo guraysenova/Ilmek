@@ -1,9 +1,9 @@
-//! In-memory video-only AVI reader for self-contained JPEG frames.
+//! In-memory AVI reader for self-contained JPEG frames and optional PCM streams.
 use super::*;
 use formats::field;
 use std::{io::Cursor, sync::Arc};
 fn long(b: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+    Some(u32::from_le_bytes(b.get(at..)?.get(..4)?.try_into().ok()?) as usize)
 }
 fn chunk<'a>(data: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     let id = data.get(..4)?;
@@ -47,7 +47,14 @@ pub(super) fn decode(data: &[u8], fields: &mut Fields) -> Option<plot::Plot> {
     if !(1.0..=60000.).contains(&frame_ms) {
         return None;
     }
-    field(fields, "Container", "AVI · JPEG video only");
+    field(fields, "Container", "AVI · JPEG video");
+    for (id, fmt) in tracks(rest) {
+        field(
+            fields,
+            &format!("AVI PCM · {id:02}"),
+            &format!("{} Hz · {} ch · {} bit", long(fmt, 4)?, fmt[2], fmt[14]),
+        );
+    }
     field(fields, "Declared frames", &count.to_string());
     field(
         fields,
@@ -64,7 +71,7 @@ pub(super) fn decode(data: &[u8], fields: &mut Fields) -> Option<plot::Plot> {
         ),
     );
     let mut frames = vec![];
-    let mut budget = 32 * 1024 * 1024usize;
+    let mut budget = settings::current().frame_limit();
     for _ in 0..5000 {
         if movie.is_empty() || frames.len() == 240 {
             break;
@@ -108,6 +115,14 @@ fn video_timing() {
     let mut body = b"AVI ".to_vec();
     let mut hdrl = b"hdrl".to_vec();
     hdrl.extend(pack(b"avih", &header));
+    hdrl.extend(pack(b"LIST", b"strl"));
+    let mut audio = b"strl".to_vec();
+    audio.extend(pack(b"strh", b"auds"));
+    audio.extend(pack(
+        b"strf",
+        &[1, 0, 1, 0, 64, 31, 0, 0, 128, 62, 0, 0, 2, 0, 16, 0],
+    ));
+    hdrl.extend(pack(b"LIST", &audio));
     body.extend(pack(b"LIST", &hdrl));
     let mut movi = b"movi".to_vec();
     for v in [0u8, 255] {
@@ -117,11 +132,14 @@ fn video_timing() {
             .unwrap();
         movi.extend(pack(b"00dc", frame.get_ref()));
     }
+    movi.extend(pack(b"01wb", &[0, 0, 1, 0]));
     body.extend(pack(b"LIST", &movi));
     let clip = pack(b"RIFF", &body);
     let plot::Plot::Animation(f) = decode(&clip, &mut Fields::new()).unwrap() else {
         panic!()
     };
+    assert_eq!(&wave(&clip, 1).unwrap()[44..], &[0, 0, 1, 0]);
+    assert!(wave(&clip, 0).is_none());
     assert_eq!(f.len(), 2);
     assert_eq!(f[1].ms, 40.);
     assert_ne!(f[0].pixels.pixels, f[1].pixels.pixels);
@@ -222,11 +240,31 @@ pub(super) fn append(
     if !item.starts_with(b"\xff\xd8") || !(1.0..=60000.0).contains(&frame_ms) {
         return None;
     }
-    let mut reader = image::ImageReader::with_format(Cursor::new(item), image::ImageFormat::Jpeg);
+    append_image(
+        frames,
+        fields,
+        item,
+        frame_ms,
+        budget,
+        image::ImageFormat::Jpeg,
+    )
+}
+pub(super) fn append_image(
+    frames: &mut Vec<animation::Frame>,
+    fields: &mut Fields,
+    item: &[u8],
+    frame_ms: f64,
+    budget: &mut usize,
+    format: image::ImageFormat,
+) -> Option<bool> {
+    if !(1.0..=60000.).contains(&frame_ms) {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(item), format);
     let mut limits = image::Limits::default();
     limits.max_image_height = Some(2048);
     limits.max_image_width = Some(2048);
-    limits.max_alloc = Some(32 * 1024 * 1024);
+    limits.max_alloc = Some(settings::current().raster_limit().min(32 * 1024 * 1024));
     reader.limits(limits);
     let frame = reader.decode().ok()?.to_rgba8();
     if frame.len() > *budget {
@@ -261,4 +299,94 @@ pub(super) fn append(
         ms: frame_ms,
     });
     Some(true)
+}
+
+fn tracks(rest: &[u8]) -> Vec<(usize, &[u8])> {
+    let Some(mut headers) = list(rest, b"hdrl") else {
+        return vec![];
+    };
+    let mut result = vec![];
+    let mut index = 0;
+    for _ in 0..256 {
+        let Some((id, item)) = chunk(&mut headers) else {
+            break;
+        };
+        if id != b"LIST" || !item.starts_with(b"strl") {
+            continue;
+        }
+        let mut stream = &item[4..];
+        let mut audio = false;
+        for _ in 0..64 {
+            let Some((kind, value)) = chunk(&mut stream) else {
+                break;
+            };
+            if kind == b"strh" {
+                audio = value.starts_with(b"auds")
+            }
+            if audio
+                && kind == b"strf"
+                && value.len() >= 16
+                && value[..2] == [1, 0]
+                && matches!(value[2], 1 | 2)
+                && value[3] == 0
+                && matches!(value[14], 8 | 16 | 24 | 32)
+                && value[15] == 0
+            {
+                let align = value[2] * (value[14] / 8);
+                let rate = long(value, 4).unwrap_or(0);
+                if (8000..=192000).contains(&rate)
+                    && value[12..14] == [align, 0]
+                    && long(value, 8) == Some(rate * usize::from(align))
+                {
+                    result.push((index, &value[..16]));
+                }
+                break;
+            }
+        }
+        index += 1;
+        if index >= 100 || result.len() >= 8 {
+            break;
+        }
+    }
+    result
+}
+
+#[cfg(any(test, feature = "audio-output"))]
+pub(super) fn wave(data: &[u8], index: usize) -> Option<Vec<u8>> {
+    let mut all = data;
+    let (id, riff) = chunk(&mut all)?;
+    if id != b"RIFF" || !riff.starts_with(b"AVI ") {
+        return None;
+    }
+    let rest = &riff[4..];
+    let (_, fmt) = tracks(rest).into_iter().find(|t| t.0 == index)?;
+    let mut movie = list(rest, b"movi")?;
+    let tag = format!("{index:02}wb");
+    let mut wave = b"RIFF0000WAVEfmt ".to_vec();
+    wave.extend(16u32.to_le_bytes());
+    wave.extend(fmt);
+    wave.extend(b"data0000");
+    for _ in 0..32768 {
+        if movie.is_empty() {
+            break;
+        }
+        let (id, payload) = chunk(&mut movie)?;
+        if id == tag.as_bytes() {
+            if wave.len() + payload.len() > 8 * 1024 * 1024 {
+                return None;
+            }
+            wave.extend(payload);
+        }
+    }
+    let n = wave.len() - 44;
+    if !movie.is_empty() || n == 0 || n % usize::from(fmt[12]) != 0 {
+        return None;
+    }
+    if n % 2 == 1 {
+        wave.push(0);
+    }
+    let size = (wave.len() - 8) as u32;
+    wave[4..8].copy_from_slice(&size.to_le_bytes());
+    wave[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+    Some(wave)
 }

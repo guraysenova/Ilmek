@@ -379,3 +379,46 @@ fn localized_keys() {
     assert_eq!(f["Translation · /menu/file"], "Dosya");
     assert!(xml("<!DOCTYPE root><root/>", &mut f).is_none());
 }
+
+pub(super) fn xcstrings(doc: &serde_json::Value, fields: &mut Fields) -> Option<()> {
+    let mut catalog = Catalog::default();
+    field(fields, "Source language", doc["sourceLanguage"].as_str()?);
+    for (key, entry) in doc["strings"].as_object()?.iter().take(2000) {
+        if key.len() > 180 {
+            continue;
+        }
+        for (lang, record) in entry["localizations"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .take(64)
+        {
+            if lang.is_empty()
+                || lang.len() > 24
+                || !lang
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                continue;
+            }
+            if let Some(value) = record["stringUnit"]["value"].as_str() {
+                field(fields, &format!("Language · {lang}"), lang);
+                catalog.entry(fields, &format!("{lang}/{key}"), value, Some(key));
+            }
+            if fields.len() >= 4000 {
+                break;
+            }
+        }
+    }
+    catalog.finish(fields);
+    Some(())
+}
+
+#[test]
+fn language_qualified_catalog() {
+    let doc = serde_json::json!({"sourceLanguage":"en","strings":{"Hello":{"localizations":{"es":{"stringUnit":{"value":"Hola"}},"tr":{"stringUnit":{"value":"Merhaba"}}}}}});
+    let mut f = Fields::new();
+    xcstrings(&doc, &mut f).unwrap();
+    assert_eq!(f["Translation · es/Hello"], "Hola");
+    assert_eq!(f["Translation · tr/Hello"], "Merhaba");
+}

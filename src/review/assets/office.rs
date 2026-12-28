@@ -6,6 +6,24 @@ use quick_xml::{
     Reader,
 };
 
+// Limit nesting independently of XML byte and event caps. A premature
+// EOF must not turn a partial worksheet into a complete comparison.
+fn next_event<'a>(reader: &mut Reader<&'a [u8]>, depth: &mut usize) -> Option<Event<'a>> {
+    let event = reader.read_event().ok()?;
+    match &event {
+        Event::Start(_) => {
+            *depth += 1;
+            if *depth > 96 {
+                return None;
+            }
+        }
+        Event::End(_) => *depth = depth.checked_sub(1)?,
+        Event::Eof if *depth != 0 => return None,
+        Event::DocType(_) => return None,
+        _ => (),
+    }
+    Some(event)
+}
 fn attr(node: &BytesStart<'_>, key: &[u8]) -> Option<String> {
     node.attributes()
         .take(32)
@@ -19,6 +37,7 @@ fn attr(node: &BytesStart<'_>, key: &[u8]) -> Option<String> {
         })
 }
 fn read_part(xml: &[u8], title: &str, fields: &mut Fields, shared: &mut Vec<String>) -> Option<()> {
+    let mut depth = 0usize;
     let mut reader = Reader::from_reader(xml);
     let mut line = String::new();
     let mut n = 0;
@@ -31,7 +50,14 @@ fn read_part(xml: &[u8], title: &str, fields: &mut Fields, shared: &mut Vec<Stri
         if fields.len() >= 4095 {
             return None;
         }
-        match reader.read_event().ok()? {
+        match next_event(&mut reader, &mut depth)? {
+            Event::Start(e) | Event::Empty(e)
+                if title == "Paragraph" && e.local_name().as_ref() == b"pStyle" =>
+            {
+                if let Some(style) = attr(&e, b"w:val") {
+                    field(fields, &format!("Paragraph style · {:05}", n + 1), &style);
+                }
+            }
             Event::Start(e) => match e.local_name().as_ref() {
                 b"c" => {
                     cell = attr(&e, b"r")?;
@@ -92,7 +118,7 @@ fn read_part(xml: &[u8], title: &str, fields: &mut Fields, shared: &mut Vec<Stri
                 }
                 _ => {}
             },
-            Event::DocType(_) => return None,
+
             Event::Eof => return Some(()),
             _ => {}
         }
@@ -105,11 +131,33 @@ pub(super) fn inspect(data: &[u8], ext: &str, fields: &mut Fields) {
         "docx" => names.push(("word/document.xml".to_owned(), "Paragraph".into())),
         "odt" | "ods" | "odp" => names.push(("content.xml".into(), "Paragraph".into())),
         "pptx" => {
-            for i in 1..=16 {
-                names.push((format!("ppt/slides/slide{i}.xml"), format!("Slide {i:02}")));
+            let order = composite::member(data, b"ppt/presentation.xml", 256 * 1024)
+                .zip(composite::member(
+                    data,
+                    b"ppt/_rels/presentation.xml.rels",
+                    256 * 1024,
+                ))
+                .and_then(|(xml, rels)| slide_order(&xml, &rels));
+            for (index, (id, i)) in order
+                .unwrap_or_else(|| (1..=16).map(|i| (String::new(), i)).collect())
+                .into_iter()
+                .enumerate()
+            {
+                let position = index + 1;
+                if !id.is_empty() {
+                    field(
+                        fields,
+                        &format!("Slide position · ID {id}"),
+                        &position.to_string(),
+                    );
+                }
+                names.push((
+                    format!("ppt/slides/slide{i}.xml"),
+                    format!("Slide {position:02}"),
+                ));
                 names.push((
                     format!("ppt/notesSlides/notesSlide{i}.xml"),
-                    format!("Notes {i:02}"),
+                    format!("Notes {position:02}"),
                 ))
             }
         }
@@ -207,6 +255,7 @@ pub(super) fn ods(data: &[u8], fields: &mut Fields) -> Option<BTreeMap<String, g
 }
 
 fn spreadsheet(xml: &[u8], fields: &mut Fields) -> Option<BTreeMap<String, grid::Table>> {
+    let mut depth = 0usize;
     let mut reader = Reader::from_reader(xml);
     let mut tables = BTreeMap::new();
     let mut name = String::new();
@@ -222,7 +271,7 @@ fn spreadsheet(xml: &[u8], fields: &mut Fields) -> Option<BTreeMap<String, grid:
     let mut bytes = 4 * 1024 * 1024usize;
     let mut limited = false;
     for _ in 0..100000 {
-        let event = reader.read_event().ok()?;
+        let event = next_event(&mut reader, &mut depth)?;
         if let Event::Start(ref e) | Event::Empty(ref e) = event {
             let count = |key: &[u8]| {
                 attr(e, key)
@@ -334,7 +383,7 @@ fn spreadsheet(xml: &[u8], fields: &mut Fields) -> Option<BTreeMap<String, grid:
                 }
                 _ => (),
             },
-            Event::DocType(_) => return None,
+
             Event::Eof => {
                 if limited {
                     field(
@@ -358,4 +407,84 @@ fn ods_repetition_and_formulas() {
     assert_eq!(sheets["Data"].rows.len(), 2);
     assert_eq!(&sheets["Data"].rows[0][1], "ok&!");
     assert_eq!(fields["Formula · Data · R1C3"], "of:=1+2");
+}
+
+// Stable slide IDs survive a reorder even when package member names change.
+fn slide_order(xml: &[u8], rels: &[u8]) -> Option<Vec<(String, usize)>> {
+    let mut paths = BTreeMap::new();
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, bytes) in [rels, xml].into_iter().enumerate() {
+        let mut depth = 0usize;
+        let mut reader = Reader::from_reader(bytes);
+        for _ in 0..32768 {
+            match next_event(&mut reader, &mut depth)? {
+                Event::Start(e) | Event::Empty(e)
+                    if index == 0 && e.local_name().as_ref() == b"Relationship" =>
+                {
+                    if attr(&e, b"TargetMode").is_some() {
+                        continue;
+                    }
+                    let target = attr(&e, b"Target")?;
+                    if let Some(number) = target
+                        .trim_start_matches("/ppt/")
+                        .strip_prefix("slides/slide")
+                        .and_then(|v| v.strip_suffix(".xml"))
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        paths.insert(attr(&e, b"Id")?, number as usize);
+                    }
+                }
+                Event::Start(e) | Event::Empty(e)
+                    if index == 1 && e.local_name().as_ref() == b"sldId" =>
+                {
+                    let id = attr(&e, b"id")?.parse::<u32>().ok()?.to_string();
+                    if !seen.insert(id.clone()) {
+                        return None;
+                    }
+                    order.push((id, *paths.get(&attr(&e, b"r:id")?)?));
+                    if order.len() == 16 {
+                        break;
+                    }
+                }
+
+                Event::Eof => break,
+                _ => (),
+            }
+        }
+    }
+    (!order.is_empty()).then_some(order)
+}
+
+#[test]
+fn presentation_order_and_paragraph_styles() {
+    let xml =
+        br#"<p:sldIdLst><p:sldId id="256" r:id="r2"/><p:sldId id="257" r:id="r1"/></p:sldIdLst>"#;
+    let rels=br#"<Relationships><Relationship Id="r1" Target="slides/slide1.xml"/><Relationship Id="r2" Target="slides/slide2.xml"/></Relationships>"#;
+    assert_eq!(
+        slide_order(xml, rels).unwrap(),
+        vec![("256".to_owned(), 2), ("257".to_owned(), 1)]
+    );
+    let mut fields = Fields::new();
+    read_part(
+        br#"<w:p><w:pStyle w:val="Title"/><w:t>A</w:t></w:p>"#,
+        "Paragraph",
+        &mut fields,
+        &mut vec![],
+    )
+    .unwrap();
+    assert_eq!(fields["Paragraph style · 00001"], "Title");
+}
+
+#[test]
+fn rejects_open_deep_and_entity_documents() {
+    let deep = format!("{}{}", "<a>".repeat(97), "</a>".repeat(97));
+    for bad in [
+        deep.as_bytes(),
+        b"<w:p><w:t>text</w:t>",
+        br#"<!DOCTYPE test [<!ENTITY x SYSTEM "file:///private">]><test>&x;</test>"#,
+    ] {
+        assert!(read_part(bad, "Paragraph", &mut Fields::new(), &mut vec![]).is_none());
+        assert!(spreadsheet(bad, &mut Fields::new()).is_none());
+    }
 }

@@ -2,10 +2,10 @@
 use super::*;
 use formats::field;
 fn word(d: &[u8], at: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(d.get(at..at + 2)?.try_into().ok()?) as usize)
+    Some(u16::from_le_bytes(d.get(at..)?.get(..2)?.try_into().ok()?) as usize)
 }
 fn long(d: &[u8], at: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize)
+    Some(u32::from_le_bytes(d.get(at..)?.get(..4)?.try_into().ok()?) as usize)
 }
 pub(super) fn parse(d: &[u8], kind: &str, f: &mut Fields) -> Option<plot::Plot> {
     let (title, order, count, offset, stride) = match kind {
@@ -115,7 +115,7 @@ pub(super) fn parse(d: &[u8], kind: &str, f: &mut Fields) -> Option<plot::Plot> 
             _ => (offset + stride * i, stride, 64),
         };
         budget = budget.checked_sub(len)?;
-        let hash = format!("{:x}", Sha256::digest(d.get(start..start + len)?));
+        let hash = format!("{:x}", Sha256::digest(d.get(start..)?.get(..len)?));
         field(f, &format!("Pattern {i:03}"), &format!("{n} rows · {hash}"));
         rows.push(csv::StringRecord::from(vec![
             i.to_string(),

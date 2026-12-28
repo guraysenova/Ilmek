@@ -37,7 +37,7 @@ fn outputs(bytes: &[u8], mut visit: impl FnMut(String, &str)) {
     if bytes.len() > 2 * 1024 * 1024 {
         return;
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Some(v) = bounded::json(bytes) else {
         return;
     };
     let mut remaining = 64;
@@ -69,6 +69,7 @@ fn outputs(bytes: &[u8], mut visit: impl FnMut(String, &str)) {
 }
 const PREFIX: &str = "Embedded picture · ";
 pub(super) fn metadata(bytes: &[u8], f: &mut Fields) {
+    resources::inspect(bytes, f, PREFIX);
     if let Some(pic) = art(bytes) {
         field(
             f,
@@ -104,6 +105,8 @@ pub(super) fn metadata(bytes: &[u8], f: &mut Fields) {
 fn picture(bytes: &[u8], name: &str) -> Option<egui::ColorImage> {
     let data = if bytes.starts_with(b"PK\x03\x04") && archive::safe(name) {
         composite::member(bytes, name.as_bytes(), 4 * 1024 * 1024)?
+    } else if bytes.starts_with(b"MZ") {
+        resources::icon(bytes, name)?
     } else if name == "Album artwork" {
         art(bytes)?.to_vec()
     } else {
@@ -135,7 +138,7 @@ pub(super) struct View {
     textures: [Option<egui::TextureHandle>; 2],
 }
 impl View {
-    pub fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+    pub fn draw(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
         let names = sides
             .iter()
             .flat_map(|s| s.fields.keys().filter_map(|k| k.strip_prefix(PREFIX)))
@@ -145,10 +148,11 @@ impl View {
             if self.name.is_empty() {
                 self.name = first.into()
             }
+            chrome::heading(tools, "Embedded picture");
             let old = self.name.clone();
-            egui::ComboBox::from_id_salt("picture name")
+            chrome::combo(tools, "picture name")
                 .selected_text(&self.name)
-                .show_ui(ui, |ui| {
+                .show_ui(tools, |ui| {
                     for name in names {
                         ui.selectable_value(&mut self.name, name.into(), name);
                     }
@@ -169,15 +173,18 @@ impl View {
                 for (i, col) in cols.iter_mut().enumerate() {
                     col.label(["Before", "After"][i]);
                     if let Some(img) = &pics[i] {
+                        if self.textures[i].is_none() && !upload_fits(col.ctx(), img.size, None) {
+                            col.weak("Embedded picture exceeds the texture budget.");
+                            continue;
+                        }
                         let tex = self.textures[i].get_or_insert_with(|| {
                             col.ctx()
                                 .load_texture("embedded", img.clone(), Default::default())
                         });
-                        col.add(
-                            egui::Image::new(&*tex)
-                                .max_width(col.available_width())
-                                .max_height(220.),
-                        );
+                        let size = tex.size_vec2();
+                        let scale =
+                            chrome::fit(size, egui::vec2(col.available_width(), 220.)).min(1.);
+                        col.add(egui::Image::new(&*tex).fit_to_exact_size(size * scale));
                     } else {
                         col.weak("Missing, invalid or over budget");
                     }

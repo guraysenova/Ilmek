@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 #[derive(PartialEq, Eq, Clone)]
-pub(super) struct Key([u8; 32], String, usize, u64, u64, bool);
+pub(super) struct Key([u8; 32], String, usize, u64, u64, bool, usize, bool);
 impl Key {
     pub fn new(data: &[u8], name: &str, variant: usize) -> Self {
         Self(
@@ -12,14 +12,42 @@ impl Key {
             super::settings::current().input_limit(),
             super::settings::current().raster_limit(),
             super::settings::current().pointer_only,
+            super::settings::current().frame_limit(),
+            super::settings::current().skip_analysis,
         )
     }
     pub fn digest(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
+// All preview workers compete for the same pool. Refuse cache insertion
+// under pressure, without failing the underlying preview.
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+struct Budget(AtomicUsize);
+static AVAILABLE: Budget = Budget(AtomicUsize::new(64 * 1024 * 1024));
+pub(super) struct Reservation<'a> {
+    pool: &'a Budget,
+    bytes: usize,
+}
+static SOURCES: Budget = Budget(AtomicUsize::new(128 * 1024 * 1024));
+pub(super) fn source(bytes: usize) -> Option<std::sync::Arc<Reservation<'static>>> {
+    SOURCES.reserve(bytes).map(std::sync::Arc::new)
+}
+impl Budget {
+    fn reserve(&self, bytes: usize) -> Option<Reservation<'_>> {
+        self.0
+            .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(bytes))
+            .ok()?;
+        Some(Reservation { pool: self, bytes })
+    }
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.pool.0.fetch_add(self.bytes, Relaxed);
+    }
+}
 pub(super) struct Cache<T> {
-    entries: VecDeque<(Key, T, usize)>,
+    entries: VecDeque<(Key, T, Reservation<'static>)>,
     used: usize,
     limit: usize,
 }
@@ -38,7 +66,7 @@ impl<T: Clone> Cache<T> {
             let Some((_, _, n)) = self.entries.pop_front() else {
                 break;
             };
-            self.used -= n;
+            self.used -= n.bytes;
         }
         target
     }
@@ -57,16 +85,19 @@ impl<T: Clone> Cache<T> {
             return;
         }
         if let Some(i) = self.entries.iter().position(|e| e.0 == key) {
-            self.used -= self.entries.remove(i).unwrap().2;
+            self.used -= self.entries.remove(i).unwrap().2.bytes;
         }
         while self.entries.len() >= 128 || self.used + size > limit {
             if let Some((_, _, n)) = self.entries.pop_front() {
-                self.used -= n
+                self.used -= n.bytes
             } else {
                 break;
             }
         }
-        self.entries.push_back((key, item.clone(), size));
+        let Some(reservation) = AVAILABLE.reserve(size) else {
+            return;
+        };
+        self.entries.push_back((key, item.clone(), reservation));
         self.used += size;
     }
 }
@@ -102,4 +133,21 @@ fn budget_and_settings_identity() {
     assert_eq!(cache.used, 0);
     saved.activate();
     assert!(cache.get(&key()).is_none());
+}
+
+#[test]
+fn concurrent_reservations_return_capacity() {
+    let pool = Budget(AtomicUsize::new(100));
+    let held = pool.reserve(60).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(pool.reserve(41).is_none());
+            assert!(pool.reserve(usize::MAX).is_none());
+            let _rest = pool.reserve(40).unwrap();
+            assert!(pool.reserve(1).is_none());
+        });
+    });
+    assert_eq!(pool.0.load(Relaxed), 40);
+    drop(held);
+    assert!(pool.reserve(100).is_some());
 }

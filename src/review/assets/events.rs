@@ -113,7 +113,7 @@ pub(super) fn log(text: &str, ext: &str) -> Plot {
         .enumerate()
         .map(|(n, line)| {
             let json = if ext != "log" {
-                serde_json::from_str::<serde_json::Value>(line).ok()
+                bounded::json(line.as_bytes())
             } else {
                 None
             };
@@ -323,4 +323,83 @@ fn offset_equivalence() {
     );
     assert!(timestamp("2024-01-01T00:00:00Z").is_some());
     assert!(timestamp("pending").is_none());
+}
+
+#[derive(Default)]
+pub(super) struct Captions {
+    filename: String,
+    active: Option<(Source, HistoryLoad<grid::Table>)>,
+}
+impl Captions {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        tools: &mut Ui,
+        root: &Path,
+        sources: &[Source; 2],
+        time: f64,
+    ) {
+        tools.menu_button("Subtitles", |ui| {
+            ui.label("Subtitle file relative to the video");
+            ui.add(chrome::field(&mut self.filename).hint_text("captions.vtt"));
+            for (i, src) in sources.iter().enumerate() {
+                let Some(path) = src.related(self.filename.trim()).filter(|p| {
+                    matches!(
+                        registry::extension(p.name()).as_str(),
+                        "srt" | "vtt" | "ass" | "ssa"
+                    )
+                }) else {
+                    continue;
+                };
+                if ui
+                    .button(["Load Before track", "Load After track"][i])
+                    .clicked()
+                {
+                    self.active = Some((path, Default::default()));
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Off").clicked() {
+                self.active = None;
+                ui.close_menu();
+            }
+        });
+        if let Some((src, load)) = &mut self.active {
+            let path = root.to_owned();
+            let source = src.clone();
+            if let Some(table) = load.get(ui, move || {
+                let text = source.read(&path)?;
+                let Some(Plot::Table(table)) = subtitles(&text, &mut Fields::new()) else {
+                    return Err("No valid subtitle cues found".into());
+                };
+                Ok(table)
+            }) {
+                let caption = cue_text(table, time as u64);
+                ui.add(egui::Label::new(RichText::new(&caption).strong()).truncate())
+                    .on_hover_text(caption);
+            }
+        }
+    }
+}
+fn cue_text(table: &grid::Table, ms: u64) -> String {
+    table
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let (a, b) = interval(row)?;
+            (a <= ms && ms < b).then(|| row.get(4)).flatten()
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+#[test]
+fn captions_end_at_exclusive_boundary() {
+    let Plot::Table(t) = subtitles("00:01.000 --> 00:02.000\nExample", &mut Fields::new()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(cue_text(&t, 999), "");
+    assert_eq!(cue_text(&t, 1000), "Example");
+    assert_eq!(cue_text(&t, 2000), "");
 }

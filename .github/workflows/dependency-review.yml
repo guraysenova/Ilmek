@@ -1,0 +1,25 @@
+name: Locked dependency review
+on:
+  schedule:
+    - cron: '23 6 * * 1'
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/dependency-review.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rustsec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the entire lockfile against RustSec
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny unsound

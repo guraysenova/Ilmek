@@ -202,7 +202,12 @@ pub(super) fn parse(data: &[u8], ext: &str, f: &mut Fields) -> Option<plot::Plot
     }
     (!tables.is_empty()).then_some(plot::Plot::Database(tables))
 }
-pub(super) fn draw(ui: &mut Ui, tables: [Option<&grid::Table>; 2], index: &mut usize) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    tools: &mut Ui,
+    tables: [Option<&grid::Table>; 2],
+    index: &mut usize,
+) {
     let n = tables
         .iter()
         .flatten()
@@ -213,7 +218,7 @@ pub(super) fn draw(ui: &mut Ui, tables: [Option<&grid::Table>; 2], index: &mut u
         return;
     }
     *index = (*index).clamp(1, n);
-    ui.add(egui::Slider::new(index, 1..=n).text("Measure"));
+    tools.add(egui::Slider::new(index, 1..=n).text("Measure"));
     ui.weak("Treble staff · pitch order only · no rhythm or key signature adjustment");
     for (i, t) in tables.into_iter().enumerate() {
         let Some(notes) = t

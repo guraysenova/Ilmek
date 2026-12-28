@@ -11,8 +11,15 @@ fn preview(data: &[u8], name: &str) -> Result<Vec<String>, String> {
     if !safe(name) {
         return Err("Invalid member name".into());
     }
-    let bytes = composite::member(data, name.as_bytes(), 256 * 1024)
-        .ok_or("Missing, encrypted, unsupported, invalid or over 256 KiB")?;
+    let bytes = if data.starts_with(b"7z") {
+        seven::entries(data)
+            .and_then(|items| items.into_iter().find(|(n, _)| n == name))
+            .filter(|(_, b)| b.len() <= 256 * 1024)
+            .map(|(_, b)| b.to_vec())
+    } else {
+        composite::member(data, name.as_bytes(), 256 * 1024)
+    }
+    .ok_or("Missing, encrypted, unsupported, invalid or over 256 KiB")?;
     if bytes.starts_with(b"PK\x03\x04") {
         let mut entries = Fields::new();
         formats::zip_entries(&bytes, &mut entries);
@@ -46,12 +53,15 @@ pub(super) struct Browser {
     result: HistoryLoad<[Result<Vec<String>, String>; 2]>,
 }
 impl Browser {
-    pub(super) fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
-        if !sides.iter().any(|s| s.bytes.starts_with(b"PK\x03\x04")) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
+        if !sides.iter().any(|s| {
+            s.bytes.starts_with(b"PK\x03\x04") || s.bytes.starts_with(b"7z\xbc\xaf\x27\x1c")
+        }) {
             return;
         }
         ui.collapsing("Archive contents", |ui| {
-            ui.horizontal_wrapped(|ui| {
+            chrome::heading(tools, "Archive path");
+            tools.horizontal_wrapped(|ui| {
                 if ui.button("Root").clicked() {
                     self.prefix.clear();
                     self.selected.clear();
@@ -100,7 +110,7 @@ impl Browser {
                             };
                             format!("{mark}{child}  {ext}")
                         };
-                        if ui.selectable_label(self.selected == path, label).clicked() {
+                        if ui.choice(self.selected == path, label).clicked() {
                             self.result = Default::default();
                             if child.ends_with('/') {
                                 self.prefix = path;
@@ -175,7 +185,7 @@ fn inventory(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
         return None;
     }
     let end = bytes.windows(4).rposition(|w| w == b"PK\x05\x06")?;
-    let header = bytes.get(end..end + 22)?;
+    let header = bytes.get(end..)?.get(..22)?;
     let count = u16::from_le_bytes(header[10..12].try_into().ok()?) as usize;
     if count > 64 {
         return None;
@@ -184,7 +194,7 @@ fn inventory(bytes: &[u8]) -> Option<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     let mut budget = 4 * 1024 * 1024usize;
     for _ in 0..count {
-        let dir = bytes.get(offset..offset + 46)?;
+        let dir = bytes.get(offset..)?.get(..46)?;
         if !dir.starts_with(b"PK\x01\x02") {
             return None;
         }

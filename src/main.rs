@@ -452,6 +452,7 @@ enum Event {
     Created(PathBuf, Option<usize>),
     Overview(PathBuf, Result<RepoStatus, String>, desk::Overview),
     Files(PathBuf, Vec<(String, String)>),
+    FileReview(PathBuf, Result<changes::FileReview, String>),
     Status(PathBuf, Result<RepoStatus, String>),
     Review(Review),
     Scanning(usize, Option<PathBuf>),
@@ -886,6 +887,23 @@ impl Dashboard {
                     }
                     self.details.insert(p, status);
                 }
+                Ok(Event::FileReview(p, result)) => {
+                    self.rx = None;
+                    self.status.clear();
+                    if self.desk.paths == [p.clone()] {
+                        match result {
+                            Ok(changes::FileReview::Applied(message)) => self.status = message,
+                            Ok(changes::FileReview::Conflict(c)) => self.desk.conflict = Some(*c),
+                            Ok(changes::FileReview::Draft(text))
+                                if self.settings.prefs.ai.enabled =>
+                            {
+                                self.assistant.prepare(&p, true, text)
+                            }
+                            Ok(changes::FileReview::Draft(_)) => (),
+                            Err(e) => self.error = e,
+                        }
+                    }
+                }
                 Ok(Event::Files(p, files)) => {
                     if self.desk.paths == [p] {
                         self.pane.text = None;
@@ -1307,6 +1325,33 @@ impl Dashboard {
         self.rows(ui, visible, ready);
     }
 }
+fn graphics_failure(
+    result: &eframe::Result<()>,
+    hidden: bool,
+    software: bool,
+) -> Option<&'static str> {
+    if !hidden
+        && matches!(
+            result,
+            Err(eframe::Error::Glutin(_)
+                | eframe::Error::NoGlutinConfigs(..)
+                | eframe::Error::OpenGL(_))
+        )
+    {
+        Some(graphics_help(software, cfg!(target_os = "macos")))
+    } else {
+        None
+    }
+}
+fn graphics_help(software: bool, mac: bool) -> &'static str {
+    if mac {
+        "Ilmek could not initialize OpenGL. Check the active display and macOS graphics support."
+    } else if software {
+        "Ilmek could not initialize software graphics. Start Ilmek with --automatic-graphics to use the default driver."
+    } else {
+        "Ilmek could not initialize OpenGL. Check the display driver or start Ilmek with --software-graphics if a software OpenGL driver is installed."
+    }
+}
 fn main() -> eframe::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|v| v == "--mcp") {
         mcp::serve();
@@ -1348,9 +1393,20 @@ fn main() -> eframe::Result<()> {
     // Match ilmek.desktop on Wayland and WM_CLASS on X11, including AppRun.
     #[cfg(target_os = "linux")]
     let viewport = viewport.with_app_id("ilmek");
-    eframe::run_native(
+    let mut graphics = app.settings.prefs.preview_options;
+    graphics.software_graphics |= std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--software-graphics");
+    let hardware_acceleration = graphics.acceleration(
+        std::env::args_os()
+            .skip(1)
+            .any(|arg| arg == "--automatic-graphics"),
+    );
+    let software = hardware_acceleration == eframe::HardwareAcceleration::Off;
+    let result = eframe::run_native(
         "Ilmek",
         eframe::NativeOptions {
+            hardware_acceleration,
             viewport: viewport
                 .with_visible(!hidden)
                 .with_active(!hidden)
@@ -1382,12 +1438,37 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(app))
         }),
-    )
+    );
+    if let Some(message) = graphics_failure(&result, hidden, software) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Ilmek graphics unavailable")
+            .set_description(message)
+            .show();
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn graphics_failure_is_quiet_for_background_launches() {
+        let failure = Err(eframe::Error::OpenGL(
+            String::from("simulated initialization failure").into(),
+        ));
+        assert!(graphics_failure(&failure, false, false).is_some());
+        assert!(graphics_failure(&failure, true, false).is_none());
+        assert!(graphics_failure(&Ok(()), false, true).is_none());
+        let other = Err(eframe::Error::AppCreation("unrelated error".into()));
+        assert!(graphics_failure(&other, false, false).is_none());
+    }
+    #[test]
+    fn graphics_recovery_suggests_a_supported_driver() {
+        assert!(graphics_help(true, false).contains("--automatic-graphics"));
+        assert!(graphics_help(false, false).contains("--software-graphics"));
+        assert!(!graphics_help(false, true).contains("--"));
+    }
     #[test]
     fn removed_member_stays_out_after_rescan_and_reload() {
         let mut settings = Settings::default();

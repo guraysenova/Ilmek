@@ -1461,6 +1461,9 @@ impl Dashboard {
         }
         if self.desk.paths.len() == 1 && self.desk.page == "History" {
             self.graph(ui);
+            if self.extra.expanded {
+                return;
+            }
         }
         if self.desk.paths.len() == 1
             && matches!(

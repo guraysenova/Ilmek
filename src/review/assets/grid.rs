@@ -20,6 +20,8 @@ pub(super) struct Grid {
     severity: String,
     measure: usize,
     width: f32,
+    manual_width: bool,
+    visible_lines: Vec<(usize, usize)>,
     hidden: BTreeSet<usize>,
     rows: Vec<[Option<usize>; 2]>,
     stats: String,
@@ -85,6 +87,12 @@ fn status(r: [Option<&StringRecord>; 2], tolerance: f64) -> usize {
 fn number(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
 }
+fn column_width(preferred: f32, manual: bool, available: f32, spacing: f32, cols: usize) -> f32 {
+    if manual || cols == 0 {
+        return preferred;
+    }
+    ((available - 70.) / cols as f32 - spacing).clamp(70., preferred.max(70.))
+}
 impl Grid {
     fn rebuild(&mut self, tables: [Option<&Table>; 2]) {
         self.rows = align(tables, self.key);
@@ -148,9 +156,23 @@ impl Grid {
                 self.stats = "Text order".into()
             }
         }
+        self.visible_lines.clear();
+        for (index, pair) in self.rows.iter().enumerate() {
+            for (side, row) in pair.iter().enumerate() {
+                if row.is_some() {
+                    self.visible_lines.push((index, side))
+                }
+            }
+        }
         self.dirty = false
     }
-    pub(super) fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2], height: f32) -> f32 {
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut Ui,
+        tools: &mut Ui,
+        sides: &[Asset; 2],
+        height: f32,
+    ) -> f32 {
         let sheets = sides
             .iter()
             .filter_map(|s| {
@@ -167,9 +189,9 @@ impl Grid {
                 self.sheet = *sheets.first().unwrap()
             }
             let old = self.sheet;
-            egui::ComboBox::from_id_salt("sheet")
+            chrome::combo(tools, "sheet")
                 .selected_text(format!("Sheet {}", self.sheet))
-                .show_ui(ui, |ui| {
+                .show_ui(tools, |ui| {
                     for n in sheets {
                         ui.selectable_value(&mut self.sheet, n, format!("Sheet {n}"));
                     }
@@ -194,9 +216,9 @@ impl Grid {
             if !names.contains(&self.table) {
                 self.table = (*first).clone();
             }
-            egui::ComboBox::from_id_salt("sqlite-table")
+            chrome::combo(tools, "sqlite-table")
                 .selected_text(&self.table)
-                .show_ui(ui, |ui| {
+                .show_ui(tools, |ui| {
                     for name in names {
                         ui.selectable_value(&mut self.table, name.clone(), name);
                     }
@@ -214,6 +236,13 @@ impl Grid {
                 ui.weak(
                     "SQLite sample · up to 100 records per table · physical field order · no WAL",
                 );
+            } else if sides
+                .iter()
+                .any(|s| s.fields.contains_key("DuckDB preview"))
+            {
+                ui.weak("DuckDB · physical storage only, first 512 blocks. No logical rows, WAL or checksum validation.");
+            } else if sides.iter().any(|s| s.fields.contains_key("HDF5 preview")) {
+                ui.weak("HDF5 · up to 1024 values per array and 8192 total");
             } else {
                 if !sides.iter().any(|s| {
                     s.fields.contains_key("Score parts") || s.fields.contains_key("NetCDF")
@@ -234,7 +263,7 @@ impl Grid {
             .any(|t| t.headers.get(2) == Some("Severity") && t.headers.get(0) == Some("Event"))
         {
             events::histogram(ui, tables);
-            ui.horizontal_wrapped(|ui| {
+            tools.horizontal_wrapped(|ui| {
                 ui.label("Severity");
                 for level in ["", "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"] {
                     self.dirty |= ui
@@ -255,10 +284,10 @@ impl Grid {
             events::timeline(ui, tables);
         }
         if sides.iter().any(|s| s.fields.contains_key("Score parts")) {
-            score::draw(ui, tables, &mut self.measure);
+            score::draw(ui, tools, tables, &mut self.measure);
         }
         if sides.iter().any(|s| s.fields.contains_key("MIDI format")) {
-            self.midi.show(ui, sides);
+            self.midi.show(ui, tools, sides);
         }
         let count = tables
             .iter()
@@ -304,16 +333,19 @@ impl Grid {
             }
             self.dirty = true;
         }
-        ui.horizontal_wrapped(|ui| {
+        chrome::heading(tools, "Table");
+        chrome::bar(tools, |ui| {
             self.dirty |= ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.query)
+                    chrome::field(&mut self.query)
                         .desired_width(105.)
-                        .hint_text("Find cell"),
+                        .hint_text("Find cell")
+                        .char_limit(512),
                 )
+                .named("Find table cell")
                 .changed();
             let old = self.key;
-            egui::ComboBox::from_id_salt("grid key")
+            chrome::combo(ui, "grid key")
                 .selected_text(
                     self.key
                         .map_or("Row number".into(), |j| format!("Key · {}", title(j))),
@@ -328,11 +360,12 @@ impl Grid {
                 });
             self.dirty |= old != self.key;
             for (i, name) in ["All", "Modified", "Added", "Removed"].iter().enumerate() {
-                self.dirty |= ui.selectable_value(&mut self.filter, i, *name).changed();
+                self.dirty |= ui.choose(&mut self.filter, i, *name).changed();
             }
             ui.menu_button("Columns", |ui| {
                 self.dirty|=ui.add(egui::DragValue::new(&mut self.tolerance).speed(0.001).range(0.0..=1e12).prefix("Absolute tolerance ")).on_hover_text("Zero compares exact text. Positive values ignore small numeric differences in the grid, preserving keys and raw properties.").changed();
-                ui.add(egui::Slider::new(&mut self.width, 70.0..=320.).text("Width"));
+                if ui.add(egui::Slider::new(&mut self.width, 70.0..=320.).text("Width")).changed(){self.manual_width=true}
+                if self.manual_width && ui.button("Fit columns").clicked(){self.manual_width=false;self.width=125.}
                 ScrollArea::vertical().max_height(200.).show(ui, |ui| {
                     for j in 0..count {
                         let mut visible = !self.hidden.contains(&j);
@@ -350,11 +383,12 @@ impl Grid {
         if self.dirty {
             self.rebuild(tables)
         }
-        ui.weak(format!(
-            "{} rows · − Before / + After · click header to sort, cell or row number to copy   {}",
+        ui.label(format!(
+            "{} rows · − Before / + After  {}",
             self.rows.len(),
             self.stats
-        ));
+        ))
+        .on_hover_text("Click a header to sort, or a cell or row number to copy.");
         if let Some(bins) = self.distribution {
             let peak = bins.iter().max().copied().unwrap_or(1).max(1);
             let (response, p) =
@@ -378,13 +412,24 @@ impl Grid {
                 }
             }
         }
-        let h = (height * 0.4).clamp(90., 340.);
+        let cols = (0..count)
+            .filter(|j| !self.hidden.contains(j))
+            .collect::<Vec<_>>();
+        let gap = ui.spacing().item_spacing.y;
+        let line = button_row_height(ui).max(20.);
+        let pitch_y = line + gap;
+        let max_lines = ((height * 0.4).clamp(90., 340.) / pitch_y).floor().max(3.) as usize;
+        let h = pitch_y * max_lines.min(self.visible_lines.len().max(1)) as f32 - gap;
+        let width = column_width(
+            self.width,
+            self.manual_width,
+            ui.available_width(),
+            ui.spacing().item_spacing.x,
+            cols.len(),
+        );
         ScrollArea::horizontal().id_salt("table x").show(ui, |ui| {
-            let cols = (0..count)
-                .filter(|j| !self.hidden.contains(j))
-                .collect::<Vec<_>>();
-            ui.set_min_width(70. + (self.width + ui.spacing().item_spacing.x) * cols.len() as f32);
-            let pitch = self.width + ui.spacing().item_spacing.x;
+            ui.set_min_width(70. + (width + ui.spacing().item_spacing.x) * cols.len() as f32);
+            let pitch = width + ui.spacing().item_spacing.x;
             let x = ui.cursor().left() + 60. + ui.spacing().item_spacing.x;
             let start = (((ui.clip_rect().left() - x) / pitch).floor() as usize).min(cols.len());
             let end =
@@ -396,7 +441,7 @@ impl Grid {
                 }
             };
             ui.horizontal(|ui| {
-                ui.add_sized([60., 20.], egui::Label::new("Row"));
+                ui.add_sized([60., line], egui::Label::new("Row"));
                 skip(ui);
                 for &j in cols {
                     let arrow = if self.sort == Some(j) {
@@ -410,9 +455,10 @@ impl Grid {
                     };
                     if ui
                         .add_sized(
-                            [self.width, 20.],
+                            [width, line],
                             egui::Button::new(format!("{}{arrow}", title(j))).truncate(),
                         )
+                        .on_hover_text(format!("Sort by {}", title(j)))
                         .clicked()
                     {
                         self.reverse = self.sort == Some(j) && !self.reverse;
@@ -424,19 +470,24 @@ impl Grid {
             ScrollArea::vertical()
                 .id_salt("table y")
                 .max_height(h)
-                .show_rows(ui, 47., self.rows.len(), |ui, range| {
-                    for i in range {
+                .show_rows(ui, line, self.visible_lines.len(), |ui, range| {
+                    for &(i, side) in &self.visible_lines[range] {
                         let pair = self.rows[i];
                         let r = rows(tables, pair);
-                        for side in 0..2 {
+                        if let Some(row) = r[side] {
                             ui.horizontal(|ui| {
-                                let Some(row) = r[side] else {
-                                    ui.allocate_space(egui::vec2(60., 20.));
-                                    return;
-                                };
                                 let label =
                                     format!("{} {}", ["−", "+"][side], pair[side].unwrap() + 1);
-                                if ui.add_sized([60., 20.], egui::Button::new(label)).clicked() {
+                                let revision = ["Before", "After"][side];
+                                let number = pair[side].unwrap() + 1;
+                                let copy = ui.add_sized([60., line], egui::Button::new(label));
+                                copy.ctx.accesskit_node_builder(copy.id, |n| {
+                                    n.set_label(format!("Copy {revision} row {number}"))
+                                });
+                                if copy
+                                    .on_hover_text("Copy row as tab-separated text")
+                                    .clicked()
+                                {
                                     ui.ctx()
                                         .copy_text(row.iter().collect::<Vec<_>>().join("\t"))
                                 }
@@ -445,19 +496,33 @@ impl Grid {
                                     let v = row.get(j).unwrap_or("");
                                     let mut text =
                                         egui::RichText::new(v.chars().take(96).collect::<String>());
-                                    if !equal(
+                                    let changed = !equal(
                                         r[1 - side].and_then(|s| s.get(j)),
                                         row.get(j),
                                         self.tolerance,
-                                    ) {
-                                        text = text.strong().color(interface::accent(ui))
+                                    );
+                                    if changed {
+                                        text = text.strong().color(layout::readable_ink(
+                                            ui.visuals().panel_fill,
+                                            interface::accent(ui),
+                                        ))
                                     }
                                     let response = ui.add_sized(
-                                        [self.width, 20.],
+                                        [width, line],
                                         egui::Label::new(text)
                                             .truncate()
                                             .sense(egui::Sense::click()),
                                     );
+                                    response.ctx.accesskit_node_builder(response.id, |node| {
+                                        let state = if changed { "changed" } else { "unchanged" };
+                                        node.set_role(egui::accesskit::Role::Button);
+                                        node.set_label(format!(
+                                            "{revision} row {number}, {}, {state}, {}",
+                                            title(j),
+                                            v.chars().take(256).collect::<String>()
+                                        ));
+                                        node.set_description("Copy cell value");
+                                    });
                                     if response.clicked() {
                                         ui.ctx().copy_text(v.to_owned())
                                     }
@@ -511,4 +576,18 @@ fn numeric_tolerance_and_schema() {
     view.rebuild([Some(&a), Some(&b)]);
     assert!(view.rows.is_empty());
     assert!(!equal(Some(""), None, 1.));
+}
+
+#[test]
+fn narrow_grid_fits_short_tables_and_skips_absent_sides() {
+    let width = column_width(125., false, 350., 8., 3);
+    assert!(70. + (width + 8.) * 3. <= 350.01);
+    assert_eq!(column_width(125., false, 350., 8., 20), 70.);
+    assert_eq!(column_width(125., true, 350., 8., 3), 125.);
+    let t = data::table(b"id,name\n1,a\n2,b\n", b',', &mut Fields::new()).unwrap();
+    let mut grid = Grid::default();
+    grid.rebuild([None, Some(&t)]);
+    assert_eq!(grid.visible_lines, [(0, 1), (1, 1)]);
+    grid.rebuild([Some(&t), None]);
+    assert_eq!(grid.visible_lines, [(0, 0), (1, 0)]);
 }

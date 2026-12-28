@@ -25,7 +25,7 @@ fn emit(out: &mut Vec<[Point; 3]>, v: &[Point], idx: &[usize], counts: &[usize])
         if !(3..=256).contains(&n) {
             return None;
         }
-        let face = idx.get(at..at + n)?;
+        let face = idx.get(at..)?.get(..n)?;
         for i in 2..n {
             if out.len() >= 40000 {
                 return None;
@@ -135,10 +135,17 @@ pub(super) fn model(data: &[u8], ext: &str, f: &mut Fields) -> Option<plot::Plot
         let name = f
             .keys()
             .filter_map(|k| k.strip_prefix("Entry · "))
-            .find(|n| n.ends_with(".usda") && archive::safe(n))?
+            .filter(|n| {
+                archive::safe(n)
+                    && (n.ends_with(".usda") || n.ends_with(".usd") || n.ends_with(".usdc"))
+            })
+            .min_by_key(|n| !n.ends_with(".usda"))?
             .to_owned();
         let bytes = composite::member(data, name.as_bytes(), 2 * 1024 * 1024)?;
         field(f, "USD layer", &name);
+        if bytes.starts_with(b"PXR-USDC") {
+            return Some(containers::inspect(&bytes, "usdc", f));
+        }
         return model(&bytes, "usda", f);
     }
     if data.len() > 2 * 1024 * 1024 {

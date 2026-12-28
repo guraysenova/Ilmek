@@ -7,6 +7,13 @@ pub(super) struct Parts {
     boxes: Vec<[Point; 2]>,
     pub normals: Vec<Tri>,
 }
+impl Parts {
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<usize>()
+            + self.boxes.capacity() * size_of::<[Point; 2]>()
+            + self.normals.capacity() * size_of::<Tri>()
+    }
+}
 fn root(parents: &mut [usize], mut i: usize) -> usize {
     while parents[i] != i {
         parents[i] = parents[parents[i]];
@@ -33,10 +40,19 @@ pub(super) fn analyse(tris: &[Tri], fields: &mut Fields) -> Option<Parts> {
     let mut vertices = BTreeMap::new();
     let key = |p: Point| p.map(|x| if x == 0. { 0 } else { x.to_bits() });
     let mut degenerate = 0;
+    let mut area = 0f64;
     for (i, t) in tris.iter().enumerate() {
         let [x, y, z]: Point = std::array::from_fn(|j| t[1][j] - t[0][j]);
         let [a, b, c]: Point = std::array::from_fn(|j| t[2][j] - t[0][j]);
-        let n = unit([y * c - z * b, z * a - x * c, x * b - y * a]);
+        let cross = [y * c - z * b, z * a - x * c, x * b - y * a];
+        area += 0.5
+            * cross
+                .map(f64::from)
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                .sqrt();
+        let n = unit(cross);
         if n == [0.; 3] {
             degenerate += 1
         }
@@ -67,6 +83,11 @@ pub(super) fn analyse(tris: &[Tri], fields: &mut Fields) -> Option<Parts> {
         result.ids.push(id);
         result.normals.push(t.map(|p| unit(vertices[&key(p)].1)));
     }
+    formats::field(
+        fields,
+        "Displayed surface area · square model units",
+        &format!("{area:.6}"),
+    );
     formats::field(fields, "Connected parts", &ids.len().to_string());
     if degenerate > 0 {
         formats::field(fields, "Degenerate triangles", &degenerate.to_string())
@@ -204,7 +225,12 @@ impl Controls {
 fn connected_components_and_clipping() {
     let t = [[-1., 0., 0.], [1., 0., 0.], [-1., 1., 0.]];
     let other = t.map(|p| p.map(|x| x + 10.));
-    let p = analyse(&[t, other, t], &mut Fields::new()).unwrap();
+    let mut fields = Fields::new();
+    let p = analyse(&[t, other, t], &mut fields).unwrap();
+    assert_eq!(
+        fields["Displayed surface area · square model units"],
+        "3.000000"
+    );
     assert_eq!(p.ids, [0, 1, 0]);
     let c = Controls {
         cut: true,

@@ -45,8 +45,16 @@ jobs:
       - if: runner.os == 'Linux'
         name: Install audio development headers for optional viewer tests
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - name: Test optional audio and PDF viewers
+      - name: Test optional audio, video, PDF and LAZ viewers
         run: cargo test --release --locked --all-features review::
+      - name: Record synthetic viewer timings
+        shell: bash
+        run: |
+          set -eo pipefail
+          echo '### Viewer profile' >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked --release --all-features profile_viewer_workloads -- --ignored --nocapture --test-threads=1 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - if: runner.os == 'Linux'
         name: Check provider HTTPS transport
         run: |
@@ -65,6 +73,7 @@ jobs:
           lipo -create target/release/ilmek "target/$other/release/ilmek" -output universal
           lipo universal -verify_arch x86_64 arm64
           sh scripts/package-mac.sh universal
+          cmp VIEWER-NOTICES.md dist/Ilmek.app/Contents/Resources/VIEWER-NOTICES.md
           cmp assets/ilmek.icns dist/Ilmek.app/Contents/Resources/ilmek.icns
           codesign --verify --strict dist/Ilmek.app
           test "$(plutil -extract CFBundleShortVersionString raw dist/Ilmek.app/Contents/Info.plist)" = "$ILMEK_VERSION"
@@ -79,6 +88,11 @@ jobs:
           dpkg-deb -x dist/Ilmek-Linux-x64.deb "$RUNNER_TEMP/ilmek-deb"
           rpm -qpl dist/Ilmek-Linux-x64.rpm > "$RUNNER_TEMP/ilmek-rpm-files"
           dist/Ilmek-Linux-x64.AppImage --appimage-extract
+          tar -xOf dist/Ilmek-Linux-x64.tar.gz VIEWER-NOTICES.md | cmp VIEWER-NOTICES.md -
+          notice=usr/share/doc/ilmek/VIEWER-NOTICES.md
+          cmp VIEWER-NOTICES.md "squashfs-root/$notice"
+          cmp VIEWER-NOTICES.md "$RUNNER_TEMP/ilmek-deb/$notice"
+          grep -Fx "/$notice" "$RUNNER_TEMP/ilmek-rpm-files"
           cmp assets/ilmek-512.png squashfs-root/.DirIcon
           cmp squashfs-root/ilmek.desktop squashfs-root/usr/share/applications/ilmek.desktop
           grep -Fx 'Icon=ilmek' squashfs-root/ilmek.desktop
@@ -97,9 +111,32 @@ jobs:
           Copy-Item target/release/ilmek.exe dist/Ilmek-Windows-x64.exe
           python scripts/test-exe-icon.py dist/Ilmek-Windows-x64.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -Path target/release/ilmek.exe, LICENSE, vendor/eframe/LICENSE-APACHE, vendor/eframe/LOCAL-CHANGES.md -DestinationPath dist/Ilmek-Windows-x64.zip
+          Compress-Archive -Path target/release/ilmek.exe, LICENSE, VIEWER-NOTICES.md, vendor/eframe/LICENSE-APACHE, vendor/eframe/LOCAL-CHANGES.md -DestinationPath dist/Ilmek-Windows-x64.zip
+          $archive = [IO.Compression.ZipFile]::OpenRead("dist/Ilmek-Windows-x64.zip")
+          try {
+            if (!$archive.GetEntry("VIEWER-NOTICES.md")) { throw "Viewer notices missing from ZIP" }
+          } finally { $archive.Dispose() }
           dotnet tool install --global wix --version 5.0.2
           wix build scripts/windows.wxs -d "Version=$env:ILMEK_VERSION" -arch x64 -o dist/Ilmek-Windows-x64.msi
+      - name: Record default executable and package sizes
+        shell: bash
+        run: |
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+
+          binary = Path("target/release") / ("ilmek.exe" if os.name == "nt" else "ilmek")
+          packages = sorted(p for p in Path("dist").glob("Ilmek-*") if p.is_file()
+                            and p.name.endswith((".zip", ".tar.gz", ".msi", ".dmg", ".rpm", ".deb", ".AppImage")))
+          if not packages:
+              raise SystemExit("No desktop packages to measure")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
+              print(f"### Default build for {os.environ['RUNNER_OS']} ({os.environ['RUNNER_ARCH']})", file=report)
+              print("\n| File | Bytes | MiB |\n| --- | ---: | ---: |", file=report)
+              for path in [binary, *packages]:
+                  size = path.stat().st_size
+                  print(f"| {path.name} | {size:,} | {size / 2**20:.2f} |", file=report)
+          PYTHON
       - uses: actions/upload-artifact@v4
         with:
           name: Ilmek-${{ runner.os }}-${{ runner.arch }}

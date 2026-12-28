@@ -63,7 +63,7 @@ pub(super) fn atlas(
         &format!("{} B · {:x}", bytes.len(), Sha256::digest(&bytes)),
     );
     let img = sheet(&bytes)?;
-    let mut budget = 8_388_608;
+    let mut budget = settings::current().frame_limit() / 4;
     let mut frames = vec![];
     let mut seen = BTreeSet::new();
     let mut append = |label: &str, item: &Value| -> Option<()> {
@@ -111,7 +111,7 @@ fn grid(data: &[u8], columns: usize, rows: usize, delay: usize) -> Result<Vec<Fr
         return Err("The grid must divide the image exactly.".into());
     }
     let (w, h) = (img.width() / columns, img.height() / rows);
-    let mut budget = 8_388_608;
+    let mut budget = settings::current().frame_limit() / 4;
     (0..columns * rows)
         .map(|i| {
             crop(
@@ -131,6 +131,7 @@ pub(super) struct Sheets {
     slices: HistoryLoad<[Vec<Frame>; 2]>,
     active: bool,
     sequence: bool,
+    automatic: bool,
 }
 impl Sheets {
     pub(super) fn controls<'a>(
@@ -155,12 +156,21 @@ impl Sheets {
                 ui.add(egui::DragValue::new(rows).range(1..=240).prefix("Rows "));
                 ui.add(egui::DragValue::new(ms).range(10..=60000).suffix(" ms"));
                 if sources.iter().any(|s|numbered(s.name(),1).is_some()) && ui.button("Load sequence").on_hover_text("Read up to 32 consecutive numbered siblings from this version, stopping at a gap").clicked(){
+                    self.automatic=false;
                     self.sequence=true;
                     self.active=true;
                     self.slices=Default::default();
                     reset=true;
                 }
+                if ui.button("Auto slice").on_hover_text("Detect equally sized frames separated by fully transparent gutters").clicked() {
+                    self.automatic=true;
+                    self.sequence=false;
+                    self.active=true;
+                    self.slices=Default::default();
+                    reset=true;
+                }
                 if ui.button("Slice").clicked() {
+                    self.automatic=false;
                     self.sequence=false;
                     self.active = true;
                     self.slices = Default::default();
@@ -179,6 +189,7 @@ impl Sheets {
         }
         let [cols, rows, delay] = self.config.unwrap();
         let data = sides.each_ref().map(|a| a.bytes.clone());
+        let automatic = self.automatic;
         let sequence = self.sequence;
         let root = root.to_owned();
         let sources = sources.clone();
@@ -186,7 +197,10 @@ impl Sheets {
             let mut pair = [Vec::new(), Vec::new()];
             for ((output, input), source) in pair.iter_mut().zip(data).zip(sources) {
                 if !input.is_empty() {
-                    if sequence {
+                    if automatic {
+                        let image = sheet(&input).ok_or("Use a raster sheet up to 1600 pixels on each edge.")?;
+                        *output = automatic_frames(&image,delay).ok_or("No uniform grid with transparent gutters found. Set columns and rows and choose Slice.")?;
+                    } else if sequence {
                         *output = sequence_frames(&root, &source, &input, delay, cancelled)?;
                     } else {
                         *output = grid(&input, cols, rows, delay)?
@@ -256,7 +270,9 @@ fn sequence_frames(
         let Some(other) = numbered(src.name(), i).and_then(|name| src.related(&name)) else {
             break;
         };
-        if size[0] * size[1] * (i as usize + 1) > 8_388_608 || limit == 0 {
+        if size[0] * size[1] * (i as usize + 1) > settings::current().frame_limit() / 4
+            || limit == 0
+        {
             break;
         }
         let Ok(bytes) = other.bytes(root, 8) else {
@@ -292,4 +308,73 @@ fn numbered_siblings_and_gaps() {
     let frames = sequence_frames(dir.path(), &src, &bytes, 50, &|| false).unwrap();
     assert_eq!(frames.len(), 2);
     assert!(sequence_frames(dir.path(), &src, &bytes, 50, &|| true).is_err());
+}
+
+// Accept only a regular Cartesian grid with a nonempty sprite in each cell.
+fn automatic_frames(image: &egui::ColorImage, delay: usize) -> Option<Vec<Frame>> {
+    fn runs(mask: Vec<bool>) -> Option<Vec<(usize, usize)>> {
+        let mut regions = Vec::new();
+        let mut start = None;
+        for (i, on) in mask.into_iter().chain([false]).enumerate() {
+            if on {
+                start.get_or_insert(i);
+            } else if let Some(x) = start.take() {
+                regions.push((x, i - x));
+            }
+        }
+        let width = regions.first()?.1;
+        if regions.iter().any(|r| r.1 != width)
+            || regions
+                .windows(3)
+                .any(|r| r[1].0 - r[0].0 != r[2].0 - r[1].0)
+        {
+            return None;
+        }
+        Some(regions)
+    }
+    let columns = runs(
+        (0..image.width())
+            .map(|x| (0..image.height()).any(|y| image[(x, y)].a() > 0))
+            .collect(),
+    )?;
+    let rows = runs(
+        (0..image.height())
+            .map(|y| (0..image.width()).any(|x| image[(x, y)].a() > 0))
+            .collect(),
+    )?;
+    if !(2..=240).contains(&columns.len().checked_mul(rows.len())?) {
+        return None;
+    }
+    let mut frames = Vec::new();
+    let mut budget = settings::current().frame_limit() / 4;
+    for (y, h) in rows {
+        for &(x, w) in &columns {
+            let frame = crop(image, [x, y, w, h], delay as f64, &mut budget)?;
+            if !frame.pixels.pixels.iter().any(|c| c.a() > 0) {
+                return None;
+            }
+            frames.push(frame);
+        }
+    }
+    Some(frames)
+}
+
+#[test]
+fn automatic_slicing_rejects_ambiguous_gutters() {
+    let mut img = egui::ColorImage::new([5, 5], Color32::WHITE);
+    assert!(automatic_frames(&img, 100).is_none());
+    for i in 0..5 {
+        img[(2, i)] = Color32::TRANSPARENT;
+        img[(i, 2)] = Color32::TRANSPARENT;
+    }
+    let frames = automatic_frames(&img, 95).unwrap();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[3].pixels.size, [2, 2]);
+    assert_eq!(frames[0].ms, 95.);
+    for y in 0..2 {
+        for x in 0..2 {
+            img[(x, y)] = Color32::TRANSPARENT;
+        }
+    }
+    assert!(automatic_frames(&img, 100).is_none());
 }

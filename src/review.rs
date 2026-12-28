@@ -1,10 +1,15 @@
 mod assets;
 mod cache;
+pub(crate) mod chrome;
+use chrome::ViewerControls;
 mod composite;
 pub(crate) mod gallery;
+mod gesture;
 mod images;
 mod lines;
+pub(crate) use lines::Action as LineAction;
 mod pdf;
+mod process;
 mod settings;
 use settings::options;
 pub(crate) use settings::Options;
@@ -15,6 +20,47 @@ mod vector;
 use super::*;
 use egui::{RichText, ScrollArea, Ui};
 use std::io::Read;
+
+// Keep a stable spoken name when a hint disappears as the user types.
+trait PreviewLabel {
+    fn named(self, label: &str) -> Self;
+}
+impl PreviewLabel for egui::Response {
+    fn named(self, label: &str) -> Self {
+        self.ctx
+            .accesskit_node_builder(self.id, |node| node.set_label(label));
+        self
+    }
+}
+
+fn button_row_height(ui: &Ui) -> f32 {
+    (ui.text_style_height(&egui::TextStyle::Button) + 2. * ui.spacing().button_padding.y)
+        .ceil()
+        .max(ui.spacing().interact_size.y)
+}
+fn stacked(ui: &Ui, single: Option<usize>) -> bool {
+    single.is_none()
+        && match options(ui.ctx()).split_direction {
+            1 => false,
+            2 => true,
+            _ => ui.available_width() < 440.,
+        }
+}
+fn comparison(ui: &mut Ui, single: Option<usize>, mut draw: impl FnMut(&mut Ui, usize)) {
+    if let Some(index) = single {
+        ui.push_id(index, |ui| draw(ui, index));
+    } else if stacked(ui, single) {
+        for i in 0..2 {
+            ui.push_id(i, |ui| draw(ui, i));
+        }
+    } else {
+        ui.columns(2, |cols| {
+            for (index, col) in cols.iter_mut().enumerate() {
+                draw(col, index);
+            }
+        });
+    }
+}
 
 fn reduced_motion(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp(egui::Id::new("preview_reduced_motion")))
@@ -52,14 +98,207 @@ pub enum Mode {
     After,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Source {
     Absent,
     Blob(String),
     Disk(String),
 }
 
+// Preview reads must remain local, including in partial clones and linked worktrees.
+pub(crate) fn preview_git(root: &Path) -> std::process::Command {
+    let mut cmd = git(root);
+    // An IDE or parent Git hook can export a different checkout or index.
+    // Preview commands only read the selected repository and never need transport.
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ]);
+    cmd
+}
+
+fn protected_component(part: &str) -> bool {
+    let name = part.trim_end_matches([' ', '.']);
+    if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case("git~1") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if part.contains(':') || part.ends_with([' ', '.']) {
+            return true;
+        }
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(
+            stem.as_str(),
+            "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
+        ) {
+            return true;
+        }
+        if stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Pin each directory while opening the next component. Path validation
+// alone cannot protect the interval between canonicalization and open.
+#[cfg(unix)]
+fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{open, openat, statat, AtFlags, Mode, OFlags};
+    let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let mut parent = open(
+        root,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(denied());
+        };
+        if parts.peek().is_none() {
+            return Ok(openat(&parent, name, flags, Mode::empty())?.into());
+        }
+        parent = openat(&parent, name, flags | OFlags::DIRECTORY, Mode::empty())?;
+        if !matches!(
+            statat(&parent, ".git", AtFlags::SYMLINK_NOFOLLOW),
+            Err(rustix::io::Errno::NOENT)
+        ) {
+            return Err(denied());
+        }
+    }
+    Err(denied())
+}
+
+#[cfg(windows)]
+fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const REPARSE_POINT: u32 = 0x400;
+    const OPEN_REPARSE_POINT: u32 = 0x00200000;
+    let mut path = root.to_owned();
+    for part in relative.components() {
+        path.push(part);
+        if fs::symlink_metadata(&path)?.file_attributes() & REPARSE_POINT != 0 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_beneath(root: &Path, relative: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(root.join(relative))
+}
+#[cfg(all(test, unix))]
+#[test]
+fn changed_parent_is_rechecked_at_open() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    fs::create_dir(p.join("maps")).unwrap();
+    fs::write(p.join("maps/a.png"), b"data").unwrap();
+    let checked = Source::regular_path(p, "maps/a.png").unwrap();
+    let relative = checked.strip_prefix(p).unwrap();
+    assert!(open_beneath(p, relative).is_ok());
+    fs::rename(p.join("maps"), p.join("other")).unwrap();
+    symlink("other", p.join("maps")).unwrap();
+    assert!(open_beneath(p, relative).is_err());
+    symlink("other/a.png", p.join("linked")).unwrap();
+    assert!(open_beneath(p, Path::new("linked")).is_err());
+    fs::write(p.join("other/.git"), b"").unwrap();
+    assert!(open_beneath(p, Path::new("other/a.png")).is_err());
+}
 impl Source {
+    pub(crate) fn checked_path(p: &Path, file: &str) -> Result<PathBuf, String> {
+        if file.is_empty()
+            || file.split(['/', '\\']).any(protected_component)
+            || Path::new(file)
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("Invalid preview path.".into());
+        }
+        let path = p.join(file);
+        for parent in path.ancestors().skip(1).take_while(|dir| *dir != p) {
+            if parent.is_symlink() || parent.join(".git").exists() {
+                return Err("Preview cannot cross linked folders or nested repositories.".into());
+            }
+        }
+        Ok(path)
+    }
+    fn regular_path(p: &Path, file: &str) -> Result<PathBuf, String> {
+        let path = Self::checked_path(p, file)?;
+        if path.is_symlink()
+            || !path.is_file()
+            || !path
+                .canonicalize()
+                .map_err(|e| e.to_string())?
+                .starts_with(p.canonicalize().map_err(|e| e.to_string())?)
+        {
+            return Err("No regular file to preview.".into());
+        }
+        Ok(path)
+    }
+
+    fn open_regular(root: &Path, file: &str) -> Result<fs::File, String> {
+        let path = Self::regular_path(root, file)?;
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| "Invalid preview path.")?;
+        let handle = open_beneath(root, relative).map_err(|_| "No regular file to preview.")?;
+        if !handle.metadata().is_ok_and(|m| m.is_file()) {
+            return Err("No regular file to preview.".into());
+        }
+        Ok(handle)
+    }
+
     fn bytes(&self, p: &Path, mb: u64) -> Result<Vec<u8>, String> {
         let mb = mb.min(settings::current().input_limit());
         let limit = mb * 1024 * 1024;
@@ -68,63 +307,52 @@ impl Source {
         match self {
             Self::Absent => return Err("File does not exist in this version.".into()),
             Self::Blob(spec) => {
-                let read_git = |args: &[&str]| {
-                    let out = git(p)
-                        .env("GIT_NO_LAZY_FETCH", "1")
-                        .env("GIT_NO_REPLACE_OBJECTS", "1")
-                        .args(args)
-                        .output()
-                        .map_err(err)?;
+                let read_git = |args: &[&str], cap| {
+                    let out = process::collect(preview_git(p).args(args), cap, &|| false)?;
                     if !out.status.success() {
                         return Err("Revision unavailable locally.".to_owned());
                     }
                     Ok(out.stdout)
                 };
-                let id = read_git(&["rev-parse", "--verify", "--end-of-options", spec])?;
+                let id = read_git(&["rev-parse", "--verify", "--end-of-options", spec], 128)?;
                 let id = std::str::from_utf8(&id)
                     .map_err(|_| "Invalid object ID")?
                     .trim();
                 if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err("Invalid object ID".into());
                 }
-                let size = String::from_utf8_lossy(&read_git(&["cat-file", "-s", id])?)
+                let size = String::from_utf8_lossy(&read_git(&["cat-file", "-s", id], 64)?)
                     .trim()
                     .parse::<u64>()
                     .unwrap_or(u64::MAX);
                 if size > limit {
                     return Err(format!("File exceeds the {mb} MB preview limit."));
                 }
-                data = read_git(&["cat-file", "blob", id])?;
+                // Verify availability and size before consulting the process-local cache.
+                thread_local! {
+                    static BLOBS:std::cell::RefCell<cache::Cache<Vec<u8>>>=std::cell::RefCell::new(cache::Cache::new(4*1024*1024));
+                }
+                let key = cache::Key::new(p.as_os_str().as_encoded_bytes(), id, size as usize);
+                if let Some(hit) = BLOBS.with(|c| c.borrow_mut().get(&key)) {
+                    return Ok(hit);
+                }
+                data = read_git(&["cat-file", "blob", id], size as usize)?;
+                if data.len() as u64 != size {
+                    return Err("Unexpected Git blob size".into());
+                }
+                BLOBS.with(|c| c.borrow_mut().put(key, &data, data.len()));
             }
             Self::Disk(file) => {
-                if Path::new(file)
-                    .components()
-                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err("Invalid preview path.".into());
-                }
-                let path = p.join(file);
-                for parent in path.ancestors().skip(1).take_while(|dir| *dir != p) {
-                    if parent.is_symlink() || parent.join(".git").exists() {
-                        return Err(
-                            "Preview cannot cross linked folders or nested repositories.".into(),
-                        );
-                    }
-                }
-                if path.is_symlink()
-                    || !path.is_file()
-                    || !path
-                        .canonicalize()
-                        .map_err(err)?
-                        .starts_with(p.canonicalize().map_err(err)?)
-                {
+                let file = Self::open_regular(p, file)?;
+                let metadata = file.metadata().map_err(err)?;
+                if !metadata.is_file() {
                     return Err("No regular file to preview.".into());
                 }
-                fs::File::open(path)
-                    .map_err(err)?
-                    .take(limit + 1)
-                    .read_to_end(&mut data)
-                    .map_err(err)?;
+                if metadata.len() > limit {
+                    return Err(format!("File exceeds the {mb} MB preview limit."));
+                }
+                // Still cap the stream in case the working copy grows after metadata().
+                file.take(limit + 1).read_to_end(&mut data).map_err(err)?;
                 if data.len() as u64 > limit {
                     return Err(format!("File exceeds the {mb} MB preview limit."));
                 }
@@ -132,7 +360,18 @@ impl Source {
         }
         Ok(data)
     }
+    fn link_text(&self, p: &Path) -> Option<String> {
+        let Self::Disk(file) = self else { return None };
+        let path = Self::checked_path(p, file).ok()?;
+        if !path.is_symlink() {
+            return None;
+        }
+        Some(fs::read_link(path).ok()?.to_string_lossy().into_owned())
+    }
     fn read(&self, p: &Path) -> Result<String, String> {
+        if let Some(target) = self.link_text(p) {
+            return Ok(target);
+        }
         let data = self.bytes(p, 2)?;
         if data.contains(&0) {
             return Err("Binary file · no text preview.".into());
@@ -256,18 +495,63 @@ impl Preview {
         }
     }
     pub fn draw(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, labels: [&str; 2], height: f32) {
+        ui.scope(|ui| {
+            chrome::configure(ui);
+            // Nested viewers retain their own pan/zoom and virtualized rows.
+            // Give the surrounding controls a scroll path when they wrap.
+            let viewport = ui.available_height().max(180.);
+            ScrollArea::vertical()
+                .id_salt("viewer-body")
+                .max_height(viewport)
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.draw_content(ui, p, mode, labels, height));
+        });
+    }
+    fn draw_content(
+        &mut self,
+        ui: &mut Ui,
+        p: &Path,
+        mode: &mut Mode,
+        labels: [&str; 2],
+        height: f32,
+    ) {
+        chrome::file_header(ui, labels);
         let picture = images::Images::supported(&self.sources) || self.inspector.discovered_image();
+        self.inspector
+            .navigate(ui, &self.sources, picture, self.binary);
+        chrome::workspace(ui, height, |ui, tools| {
+            self.draw_workspace(ui, tools, p, mode, labels, height, picture)
+        });
+    }
+    fn draw_workspace(
+        &mut self,
+        ui: &mut Ui,
+        tools: &mut Ui,
+        p: &Path,
+        mode: &mut Mode,
+        labels: [&str; 2],
+        height: f32,
+        picture: bool,
+    ) {
         if self
             .inspector
-            .show(ui, p, &self.sources, height, picture, self.binary)
+            .content(ui, tools, p, &self.sources, height, picture)
         {
+            images::Images::suspend(&mut self.images);
             return;
+        }
+        if self.inspector.patch {
+            images::Images::suspend(&mut self.images);
+        }
+        if std::mem::take(&mut self.inspector.invalidate_image) {
+            self.images = None;
+            self.animation_checked = false;
         }
         if picture && !self.inspector.patch {
             let images = self
                 .images
                 .get_or_insert_with(|| images::Images::load(p, &self.sources, ui.ctx()));
-            images.draw(ui, labels, height);
+            images.draw_with(ui, tools, labels, height);
             if images.animated && !self.animation_checked {
                 self.animation_checked = true;
                 self.inspector.open_animation();
@@ -275,14 +559,15 @@ impl Preview {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        chrome::heading(tools, "Patch layout");
+        chrome::bar(tools, |ui| {
             for (value, name) in [
                 (Mode::Split, "Split"),
                 (Mode::Unified, "Single pane"),
                 (Mode::Before, "Before"),
                 (Mode::After, "After"),
             ] {
-                ui.selectable_value(mode, value, name);
+                ui.choose(mode, value, name);
             }
             ui.colored_label(interface::accent(ui), format!("+{}", self.adds));
             ui.colored_label(
@@ -294,16 +579,15 @@ impl Preview {
                 format!("−{}", self.dels),
             );
             if ui
-                .add_enabled(
-                    !self.rows.is_empty(),
-                    egui::Button::new("Copy diff").small(),
-                )
+                .add_enabled(!self.rows.is_empty(), egui::Button::new("Copy diff"))
                 .clicked()
             {
                 ui.ctx().copy_text(self.text.clone());
             }
         });
-        ui.separator();
+        chrome::heading(tools, "Revisions");
+        chrome::detail(tools, "Before", labels[0]);
+        chrome::detail(tools, "After", labels[1]);
         let side = usize::from(*mode == Mode::After);
         if matches!(mode, Mode::Before | Mode::After) {
             ui.strong(labels[side]);
@@ -426,20 +710,92 @@ fn code(ui: &mut Ui, line: String, kind: char, gutter: impl FnOnce(&mut Ui)) {
 
 // Keep expensive decoders serialized. The batch pool waits for a whole list,
 // whereas this queue must accept new visible tiles while a batch is running.
-fn enqueue(job: impl FnOnce() + Send + 'static) {
-    schedule(false, job)
+fn generation() -> std::sync::Arc<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    std::sync::Arc::new(NEXT.fetch_add(1, Ordering::Relaxed))
 }
-fn schedule(background: bool, job: impl FnOnce() + Send + 'static) {
+// Soft ceiling for large uploads across all open previews. Count the
+// textures egui still owns, including fonts and non-viewer controls.
+fn upload_fits(
+    ctx: &egui::Context,
+    size: [usize; 2],
+    previous: Option<&egui::TextureHandle>,
+) -> bool {
+    if !texture_fits(
+        size,
+        ctx.input(|i| i.max_texture_side),
+        options(ctx).texture_pixels(),
+    ) {
+        return false;
+    }
+    let extra = (size[0] * size[1] * 4).saturating_sub(previous.map_or(0, |t| t.byte_size()));
+    if extra == 0 {
+        return true;
+    }
+    texture_room(ctx, extra, 128 * 1024 * 1024)
+}
+fn texture_room(ctx: &egui::Context, extra: usize, limit: usize) -> bool {
+    ctx.tex_manager()
+        .read()
+        .allocated()
+        .try_fold(extra, |used, (_, m)| used.checked_add(m.bytes_used()))
+        .is_some_and(|used| used <= limit)
+}
+#[test]
+fn texture_room_counts_live_handles_and_releases_dropped_images() {
+    let ctx = egui::Context::default();
+    let before = ctx
+        .tex_manager()
+        .read()
+        .allocated()
+        .map(|(_, m)| m.bytes_used())
+        .sum::<usize>();
+    let texture = ctx.load_texture(
+        "budget",
+        egui::ColorImage::new([8, 8], Color32::BLACK),
+        Default::default(),
+    );
+    assert!(!texture_room(&ctx, 1, before + 256));
+    assert!(!texture_room(&ctx, usize::MAX, usize::MAX));
+    drop(texture);
+    assert!(texture_room(&ctx, 1, before + 256));
+}
+fn texture_fits(size: [usize; 2], limit: usize, budget: usize) -> bool {
+    size.iter().all(|&n| n != 0 && n <= limit)
+        && size[0]
+            .checked_mul(size[1])
+            .is_some_and(|pixels| pixels <= budget)
+}
+#[test]
+fn separate_generations_and_missing_backend() {
+    let first = generation();
+    let second = generation();
+    let pending = std::sync::Arc::downgrade(&first);
+    assert_ne!(first, second);
+    drop(first);
+    assert!(pending.upgrade().is_none());
+    assert!(!texture_fits([usize::MAX, 2], usize::MAX, usize::MAX));
+    assert!(!texture_fits([1024, 1025], 2048, 1024 * 1024));
+    assert!(!texture_fits([1, 1], 0, 1));
+    assert!(!texture_fits([4096, 4096], 8192, 8 * 1024 * 1024));
+    assert!(texture_fits([2048, 2048], 2048, 4 * 1024 * 1024));
+}
+struct PreviewJob {
+    ticket: std::sync::Weak<u64>,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+fn schedule(background: bool, ticket: &std::sync::Arc<u64>, job: impl FnOnce() + Send + 'static) {
     use std::collections::VecDeque;
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    type Job = Box<dyn FnOnce() + Send>;
-    type Queue = Arc<(Mutex<[VecDeque<Job>; 2]>, Condvar)>;
+    type Queue = Arc<(Mutex<[VecDeque<PreviewJob>; 2]>, Condvar)>;
     static QUEUE: OnceLock<Queue> = OnceLock::new();
     let shared = QUEUE.get_or_init(|| {
         let shared: Queue = Arc::new((Mutex::new(Default::default()), Condvar::new()));
         let worker = shared.clone();
         thread::spawn(move || {
-            let mut burst = 0;
+            let mut burst = 0usize;
             loop {
                 let (lock, wake) = &*worker;
                 let mut queues = lock.lock().unwrap();
@@ -449,14 +805,20 @@ fn schedule(background: bool, job: impl FnOnce() + Send + 'static) {
                 let low = queues[0].is_empty() || (burst >= 8 && !queues[1].is_empty());
                 let work = queues[usize::from(low)].pop_front().unwrap();
                 drop(queues);
-                burst = if low { 0 } else { burst + 1 };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                if work.ticket.strong_count() == 0 {
+                    continue;
+                }
+                burst = if low { 0 } else { burst.saturating_add(1) };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work.run));
             }
         });
         shared
     });
     let (lock, wake) = &**shared;
     let mut queues = lock.lock().unwrap();
+    for queue in queues.iter_mut() {
+        queue.retain(|job| job.ticket.strong_count() > 0);
+    }
     if queues[0].len() + queues[1].len() >= 128 {
         if background {
             return;
@@ -466,16 +828,19 @@ fn schedule(background: bool, job: impl FnOnce() + Send + 'static) {
         }
     }
     let options = settings::current();
-    queues[usize::from(background)].push_back(Box::new(move || {
-        options.activate();
-        job()
-    }));
+    queues[usize::from(background)].push_back(PreviewJob {
+        ticket: Arc::downgrade(ticket),
+        run: Box::new(move || {
+            options.activate();
+            job()
+        }),
+    });
     wake.notify_one();
 }
 // Dropping a selection cancels pending work and discards late results.
 pub enum HistoryLoad<T> {
     Idle,
-    Reading(Receiver<Result<T, String>>, std::sync::Arc<()>),
+    Reading(Receiver<(u64, Result<T, String>)>, std::sync::Arc<u64>),
     Ready(Result<T, String>),
 }
 impl<T> Default for HistoryLoad<T> {
@@ -498,7 +863,7 @@ impl<T: Send + 'static> HistoryLoad<T> {
     ) -> Option<&mut T> {
         self.request(ui, true, move |_| start())
     }
-    fn request(
+    pub(crate) fn request(
         &mut self,
         ui: &mut Ui,
         background: bool,
@@ -506,23 +871,25 @@ impl<T: Send + 'static> HistoryLoad<T> {
     ) -> Option<&mut T> {
         if matches!(self, Self::Idle) {
             let (tx, rx) = channel();
-            let ticket = std::sync::Arc::new(());
+            let ticket = generation();
+            let id = *ticket;
             let pending = std::sync::Arc::downgrade(&ticket);
-            *self = Self::Reading(rx, ticket);
             let ctx = ui.ctx().clone();
-            schedule(background, move || {
+            schedule(background, &ticket, move || {
                 let cancelled = || pending.strong_count() == 0;
                 if cancelled() {
                     return;
                 }
-                if tx.send(start(&cancelled)).is_ok() {
+                if tx.send((id, start(&cancelled))).is_ok() {
                     ctx.request_repaint();
                 }
             });
+            *self = Self::Reading(rx, ticket);
         }
-        if let Self::Reading(rx, _ticket) = self {
+        if let Self::Reading(rx, ticket) = self {
             match rx.try_recv() {
-                Ok(result) => *self = Self::Ready(result),
+                Ok((id, result)) if id == **ticket => *self = Self::Ready(result),
+                Ok(_) => *self = Self::Ready(Err("Superseded preview".into())),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ui.spinner();
                     return None;
@@ -557,12 +924,63 @@ pub struct Commit {
     index: usize,
     filter: String,
     preview: HistoryLoad<Preview>,
-    patch: HistoryLoad<String>,
+    patch: HistoryLoad<PatchLines>,
     message: String,
+}
+pub(crate) fn collect_patch(
+    cmd: &mut std::process::Command,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<std::process::Output, String> {
+    process::collect(cmd, PATCH_LIMIT, cancelled)
+}
+struct PatchLines {
+    text: String,
+    ends: Vec<usize>,
+}
+impl PatchLines {
+    fn new(text: String) -> Result<Self, String> {
+        let mut ends = vec![0];
+        for line in text.split_inclusive('\n') {
+            if ends.len() > 60000 || line.len() > 65536 {
+                return Err("Commit patch exceeds 60,000 lines or 64 KiB per line. Select an individual file.".into());
+            }
+            ends.push(ends.last().unwrap() + line.len());
+        }
+        Ok(Self { text, ends })
+    }
+    fn line(&self, i: usize) -> &str {
+        self.text[self.ends[i]..self.ends[i + 1]].trim_end_matches(['\r', '\n'])
+    }
+}
+const PATCH_LIMIT: usize = 4 * 1024 * 1024;
+fn history_text(
+    p: &Path,
+    args: &[&str],
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let out = process::collect(preview_git(p).args(args), limit, cancelled)?;
+    if !out.status.success() {
+        return Err("Revision unavailable locally.".into());
+    }
+    if args.contains(&"-z") {
+        String::from_utf8(out.stdout)
+            .map_err(|_| "History contains unsupported non-UTF-8 paths.".into())
+    } else {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
 }
 impl Commit {
     pub fn load(p: &Path, hash: &str) -> Result<Self, String> {
-        let parents = output(p, &["rev-list", "--parents", "-1", hash])?;
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid commit ID".into());
+        }
+        let parents = history_text(
+            p,
+            &["rev-list", "--parents", "-1", hash, "--"],
+            65536,
+            &|| false,
+        )?;
         let parent = parents
             .split_whitespace()
             .nth(1)
@@ -584,7 +1002,7 @@ impl Commit {
             args.push(&parent);
         }
         args.extend([hash, "--"]);
-        let list = output(p, &args)?;
+        let list = history_text(p, &args, 16 * 1024 * 1024, &|| false)?;
         let mut parts = list.split_terminator('\0');
         let mut files = vec![];
         while let Some(code) = parts.next() {
@@ -595,9 +1013,26 @@ impl Commit {
             } else {
                 old.clone()
             };
+            if files.len() >= 100_000 {
+                return Err("Commit exceeds 100,000 changed paths.".into());
+            }
             files.push(Change { status, old, path });
         }
-        let message = output(p, &["show", "-s", "--format=%B", hash])?;
+        let message = history_text(
+            p,
+            &[
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--format=%B",
+                hash,
+                "--",
+            ],
+            1024 * 1024,
+            &|| false,
+        )?
+        .trim_end()
+        .to_owned();
         Ok(Self {
             hash: hash.into(),
             parent,
@@ -608,9 +1043,21 @@ impl Commit {
     }
     #[cfg(test)]
     fn preview(&self, p: &Path) -> Result<Preview, String> {
-        Self::file_preview(p, &self.hash, &self.parent, &self.files[self.index])
+        Self::file_preview(
+            p,
+            &self.hash,
+            &self.parent,
+            &self.files[self.index],
+            &|| false,
+        )
     }
-    fn file_preview(p: &Path, hash: &str, parent: &str, f: &Change) -> Result<Preview, String> {
+    fn file_preview(
+        p: &Path,
+        hash: &str,
+        parent: &str,
+        f: &Change,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Preview, String> {
         let mut args = vec![
             "--literal-pathspecs",
             "diff-tree",
@@ -635,9 +1082,7 @@ impl Commit {
         }
         // A path-limited diff of a copy can also include edits to its source.
         // Compare exactly the two blobs in that case.
-        let mut cmd = git(p);
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1");
+        let mut cmd = preview_git(p);
         if f.status == 'C' {
             cmd.args([
                 "diff",
@@ -652,11 +1097,12 @@ impl Commit {
         } else {
             cmd.args(args);
         }
-        let out = cmd.output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-        }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let text = match collect_patch(&mut cmd, cancelled) {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            Ok(_) => "Patch unavailable locally.".into(),
+            Err(e) if cancelled() => return Err(e),
+            Err(e) => format!("Patch unavailable · {e}"),
+        };
         Ok(Preview::new(text, false, Self::sources(hash, parent, f)))
     }
     fn sources(hash: &str, parent: &str, f: &Change) -> [Source; 2] {
@@ -672,164 +1118,197 @@ impl Commit {
         };
         [before, after]
     }
-    pub fn show(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, expanded: &mut bool) {
-        ui.add(
-            egui::Label::new(
-                RichText::new(self.message.lines().next().unwrap_or_default())
-                    .strong()
-                    .size(16.),
-            )
-            .truncate(),
-        )
-        .on_hover_text(&self.message);
+    fn adjacent_file(&self, forward: bool) -> Option<usize> {
+        let query = self.filter.to_lowercase();
+        let matches = |&i: &usize| {
+            let f = &self.files[i];
+            query.is_empty()
+                || f.path.to_lowercase().contains(&query)
+                || f.old.to_lowercase().contains(&query)
+        };
+        if forward {
+            (self.index + 1..self.files.len()).find(matches)
+        } else {
+            (0..self.index).rev().find(matches)
+        }
+    }
+
+    pub(crate) fn file_list(&mut self, ui: &mut Ui, p: &Path) {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Changed files · {}", self.files.len()));
+            if !self.files.is_empty() {
+                self.summary.toggle(ui);
+            }
+        });
         if self.files.is_empty() {
+            return;
+        }
+        ui.add(
+            chrome::field(&mut self.filter)
+                .desired_width(f32::INFINITY)
+                .hint_text("Filter by path"),
+        );
+        self.summary.show(ui, p, || {
+            self.files
+                .iter()
+                .map(|f| Self::sources(&self.hash, &self.parent, f))
+                .collect()
+        });
+        let query = self.filter.to_lowercase();
+        self.gallery.toggle(ui, p);
+        if self.gallery.enabled() {
+            let entries = self
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    if !f.path.to_lowercase().contains(&query)
+                        && !f.old.to_lowercase().contains(&query)
+                    {
+                        return None;
+                    }
+                    let src = if f.status == 'D' {
+                        Source::Blob(format!("{}:{}", self.parent, f.old))
+                    } else {
+                        Source::Blob(format!("{}:{}", self.hash, f.path))
+                    };
+                    gallery::picture(&src).then(|| (i, format!("{}  {}", f.status, f.path), src))
+                })
+                .collect();
+            if let Some(index) = self
+                .gallery
+                .grid(ui, entries, ui.available_height().max(115.))
+            {
+                self.index = index;
+                self.preview = HistoryLoad::Idle;
+            }
+        } else {
+            let mut matched = false;
+            ScrollArea::vertical()
+                .id_salt(("commit-files", &self.hash))
+                .max_height(ui.available_height().max(100.))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    for (i, f) in self.files.iter().enumerate() {
+                        if !query.is_empty()
+                            && !f.path.to_lowercase().contains(&query)
+                            && !f.old.to_lowercase().contains(&query)
+                        {
+                            continue;
+                        }
+                        matched = true;
+                        let desc = match f.status {
+                            'A' => "Added",
+                            'D' => "Deleted",
+                            'R' => "Renamed",
+                            'C' => "Copied",
+                            'T' => "Type changed",
+                            _ => "Modified",
+                        };
+                        let tip = if f.old != f.path {
+                            format!("{} → {}", f.old, f.path)
+                        } else {
+                            f.path.clone()
+                        };
+                        let label = format!("{}    {}", f.status, f.path);
+                        let response = ui
+                            .add(
+                                egui::Button::new(label)
+                                    .min_size(egui::vec2(ui.available_width(), 32.))
+                                    .selected(i == self.index)
+                                    .truncate(),
+                            )
+                            .on_hover_text(format!("{desc} · {tip}"));
+                        if response.clicked() && self.index != i {
+                            self.index = i;
+                            self.preview = HistoryLoad::Idle;
+                        }
+                    }
+                    if !matched {
+                        ui.weak("No matching files");
+                    }
+                });
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, p: &Path, mode: &mut Mode, expanded: &mut bool) {
+        chrome::configure(ui);
+        if self.files.is_empty() {
+            ui.label(&self.message);
             ui.weak("No file changes in this commit.");
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Changed files · {}", self.files.len()));
-            if !*expanded {
-                self.summary.toggle(ui);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .desired_width(135.)
-                        .hint_text("Filter by path"),
-                );
-                if !self.filter.is_empty() && ui.small_button("Clear").clicked() {
-                    self.filter.clear();
-                }
-            }
-            if ui
-                .button(if *expanded {
-                    "Show commits"
-                } else {
-                    "Expand preview"
-                })
-                .clicked()
-            {
-                *expanded = !*expanded;
-            }
-        });
-        if !*expanded {
-            self.summary.show(ui, p, || {
-                self.files
-                    .iter()
-                    .map(|f| Self::sources(&self.hash, &self.parent, f))
-                    .collect()
-            });
-            let query = self.filter.to_lowercase();
-            self.gallery.toggle(ui, p);
-            if self.gallery.enabled() {
-                let entries = self
-                    .files
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, f)| {
-                        if !f.path.to_lowercase().contains(&query)
-                            && !f.old.to_lowercase().contains(&query)
-                        {
-                            return None;
-                        }
-                        let src = if f.status == 'D' {
-                            Source::Blob(format!("{}:{}", self.parent, f.old))
-                        } else {
-                            Source::Blob(format!("{}:{}", self.hash, f.path))
-                        };
-                        gallery::picture(&src)
-                            .then(|| (i, format!("{}  {}", f.status, f.path), src))
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 148.).max(1.);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 30.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(width);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.message.lines().next().unwrap_or_default())
+                                .strong()
+                                .size(16.),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.message);
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(if *expanded {
+                        "Show commits"
+                    } else {
+                        "Expand preview"
                     })
-                    .collect();
-                if let Some(index) = self.gallery.grid(ui, entries, 112.) {
-                    self.index = index;
-                    self.preview = HistoryLoad::Idle;
+                    .clicked()
+                {
+                    *expanded = !*expanded;
                 }
-            } else {
-                let mut matched = false;
-                ScrollArea::vertical()
-                    .id_salt(("commit-files", &self.hash))
-                    .max_height(112.)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 3.;
-                        for (i, f) in self.files.iter().enumerate() {
-                            if !query.is_empty()
-                                && !f.path.to_lowercase().contains(&query)
-                                && !f.old.to_lowercase().contains(&query)
-                            {
-                                continue;
-                            }
-                            matched = true;
-                            let desc = match f.status {
-                                'A' => "Added",
-                                'D' => "Deleted",
-                                'R' => "Renamed",
-                                'C' => "Copied",
-                                'T' => "Type changed",
-                                _ => "Modified",
-                            };
-                            let tip = if f.old != f.path {
-                                format!("{} → {}", f.old, f.path)
-                            } else {
-                                f.path.clone()
-                            };
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 97.).max(85.);
-                                let label = format!("{}   {}", f.status, f.path);
-                                let select = ui
-                                    .add_sized(
-                                        [width, 26.],
-                                        egui::Button::new(label)
-                                            .selected(i == self.index)
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(format!("{desc} · {tip}"))
-                                    .clicked();
-                                if ui
-                                    .small_button(if i == self.index {
-                                        "Viewing"
-                                    } else {
-                                        "Preview"
-                                    })
-                                    .on_hover_text(desc)
-                                    .clicked()
-                                    || select
-                                {
-                                    if self.index != i {
-                                        self.index = i;
-                                        self.preview = HistoryLoad::Idle;
-                                    }
-                                }
-                            });
-                        }
-                        if !matched {
-                            ui.weak("No matching files");
-                        }
-                    });
+            });
+        });
+        ui.horizontal(|ui| {
+            for (forward, icon, hint) in [(false, "←", "Previous file"), (true, "→", "Next file")]
+            {
+                let target = self.adjacent_file(forward);
+                if ui
+                    .add_enabled(target.is_some(), egui::Button::new(icon))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    if let Some(index) = target {
+                        self.index = index;
+                        self.preview = HistoryLoad::Idle;
+                    }
+                }
             }
-        }
-        ui.separator();
+            ui.small(format!("{} / {}", self.index + 1, self.files.len()));
+            let f = &self.files[self.index];
+            let name = if f.old != f.path {
+                format!("{} → {}", f.old, f.path)
+            } else {
+                f.path.clone()
+            };
+            ui.add(egui::Label::new(RichText::new(&name).strong().size(16.)).truncate())
+                .on_hover_text(name);
+        });
         let f = &self.files[self.index];
-        let name = if f.old != f.path {
-            format!("{} → {}", f.old, f.path)
-        } else {
-            f.path.clone()
-        };
-        ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
-            .on_hover_text(name);
         let before = if self.parent.is_empty() {
             "Empty tree".into()
         } else {
             format!("Parent · {}", &self.parent[..8])
         };
         let after = format!("Commit · {}", &self.hash[..8]);
-        let h = (ui.ctx().screen_rect().bottom() - ui.cursor().top() - 155.).clamp(205., 960.);
+        let h = (ui.available_height() - 180.).max(205.);
         let path = p.to_owned();
         let hash = self.hash.clone();
         let parent = self.parent.clone();
         let file = f.clone();
-        if let Some(view) = self
-            .preview
-            .get(ui, move || Self::file_preview(&path, &hash, &parent, &file))
-        {
+        if let Some(view) = self.preview.request(ui, false, move |cancelled| {
+            Self::file_preview(&path, &hash, &parent, &file, cancelled)
+        }) {
             ui.push_id((&self.hash, self.index), |ui| {
                 view.draw(ui, p, mode, [&before, &after], h)
             });
@@ -837,12 +1316,36 @@ impl Commit {
         ui.collapsing("Full commit patch", |ui| {
             let path = p.to_owned();
             let hash = self.hash.clone();
-            if let Some(text) = self.patch.get(ui, move || {
-                output(&path, &["show", "--no-ext-diff", "--no-textconv", &hash])
+            if let Some(text) = self.patch.request(ui, false, move |cancelled| {
+                history_text(
+                    &path,
+                    &[
+                        "show",
+                        "--no-show-signature",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        &hash,
+                        "--",
+                    ],
+                    PATCH_LIMIT,
+                    cancelled,
+                )
+                .and_then(PatchLines::new)
             }) {
-                ScrollArea::both().max_height(220.).show(ui, |ui| {
-                    ui.monospace(text.as_str());
-                });
+                let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                ScrollArea::both().max_height(220.).show_rows(
+                    ui,
+                    height,
+                    text.ends.len() - 1,
+                    |ui, rows| {
+                        for i in rows {
+                            ui.add(
+                                egui::Label::new(RichText::new(text.line(i)).monospace()).extend(),
+                            );
+                        }
+                    },
+                );
             }
         });
     }
@@ -851,6 +1354,54 @@ impl Commit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_patch_preserves_unicode_and_blank_rows() {
+        let lines = PatchLines::new("α\r\n\n+β ".into()).unwrap();
+        assert_eq!(
+            [lines.line(0), lines.line(1), lines.line(2)],
+            ["α", "", "+β "]
+        );
+        assert!(PatchLines::new("x".repeat(65537)).is_err());
+        assert!(PatchLines::new("\n".repeat(60001)).is_err());
+    }
+    #[test]
+    fn history_rejects_options_and_caps_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(matches!(Commit::load(root,"--all"),Err(e) if e=="Invalid commit ID"));
+        output(root, &["init"]).unwrap();
+        let args = ["rev-parse", "--git-dir"];
+        assert!(history_text(root, &args, 2, &|| false)
+            .unwrap_err()
+            .contains("exceeded"));
+        assert_eq!(
+            history_text(root, &args, 128, &|| true).unwrap_err(),
+            "Cancelled"
+        );
+    }
+    #[test]
+    fn history_file_arrows_follow_filtered_and_renamed_paths() {
+        let mut commit = Commit {
+            files: [("a.png", "a.png"), ("b.txt", "b.txt"), ("c.png", "c.jpg")]
+                .into_iter()
+                .map(|(old, path)| Change {
+                    old: old.into(),
+                    path: path.into(),
+                    status: 'M',
+                })
+                .collect(),
+            filter: ".PNG".into(),
+            ..Default::default()
+        };
+        assert_eq!(commit.adjacent_file(false), None);
+        assert_eq!(commit.adjacent_file(true), Some(2));
+        commit.index = 2;
+        assert_eq!(commit.adjacent_file(false), Some(0));
+        assert_eq!(commit.adjacent_file(true), None);
+        commit.filter.clear();
+        assert_eq!(commit.adjacent_file(false), Some(1));
+    }
+
     #[test]
     fn asset_selection_opens_inline_in_changes_and_history() {
         let dir = tempfile::tempdir().unwrap();
@@ -1027,5 +1578,26 @@ mod tests {
         );
         assert_eq!(Source::Disk(name.into()).read(&root).unwrap(), "working\n");
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum RevisionAction {
+    Open(String),
+    Restore { hash: String, path: String },
+}
+impl RevisionAction {
+    fn queue(self, ui: &Ui, root: &Path) {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new(("revision action", root)), self));
+        ui.ctx().request_repaint();
+    }
+    pub(crate) fn take(ui: &Ui, root: &Path) -> Option<Self> {
+        let id = egui::Id::new(("revision action", root));
+        ui.ctx().data_mut(|data| {
+            let action = data.get_temp::<Self>(id);
+            data.remove::<Self>(id);
+            action
+        })
     }
 }

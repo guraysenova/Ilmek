@@ -7,23 +7,54 @@ pub(super) fn table(
     delimiter: u8,
     fields: &mut Fields,
 ) -> Result<grid::Table, &'static str> {
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .flexible(true)
-        .from_reader(data);
-    let headers = reader
-        .headers()
-        .map_err(|_| "Invalid table header")?
-        .clone();
-    if headers.len() > 256 || headers.is_empty() {
-        return Err("Expected 1 to 256 columns");
-    }
+    // A tiny file of separators can allocate millions of field offsets in
+    // a growable reader. Give the parser fixed output buffers instead.
+    use csv_core::ReadRecordResult;
+    const MAX_RECORD: usize = 1024 * 1024;
+    const MAX_COLUMNS: usize = 256;
+    let mut input = data;
+    let mut reader = csv_core::ReaderBuilder::new().delimiter(delimiter).build();
+    let mut buffer = vec![0; input.len().min(MAX_RECORD) + 1];
+    let mut ends = [0usize; MAX_COLUMNS + 1];
+    let mut next = || -> Result<Option<csv::StringRecord>, &'static str> {
+        let (mut bytes, mut cols) = (0, 0);
+        loop {
+            let (state, consumed, written, fields) =
+                reader.read_record(input, &mut buffer[bytes..], &mut ends[cols..]);
+            input = &input[consumed..];
+            bytes += written;
+            cols += fields;
+            if cols > MAX_COLUMNS || state == ReadRecordResult::OutputEndsFull {
+                return Err("Table row exceeds 256 columns");
+            }
+            if bytes > MAX_RECORD || state == ReadRecordResult::OutputFull {
+                return Err("Table row exceeds 1 MiB");
+            }
+            match state {
+                ReadRecordResult::End => return Ok(None),
+                ReadRecordResult::Record => break,
+                ReadRecordResult::InputEmpty => continue,
+                _ => return Err("Invalid delimited record"),
+            }
+        }
+        let mut record = csv::StringRecord::with_capacity(bytes, cols);
+        let mut start = 0;
+        for &end in &ends[..cols] {
+            let value =
+                std::str::from_utf8(&buffer[start..end]).map_err(|_| "Invalid delimited record")?;
+            record.push_field(value);
+            start = end;
+        }
+        Ok(Some(record))
+    };
+    let headers = next()?
+        .filter(|r| !r.is_empty())
+        .ok_or("Expected 1 to 256 columns")?;
     let mut rows = vec![];
     let mut unique = BTreeSet::new();
     let mut keyed = true;
     let mut cells = 0;
-    for r in reader.records() {
-        let r = r.map_err(|_| "Invalid delimited record")?;
+    while let Some(r) = next()? {
         cells += r.len();
         if cells > 32000 || rows.len() >= 4096 {
             field(fields, "Limit", "Only the first rows are shown");
@@ -292,4 +323,20 @@ fn manifest_versions() {
     assert_eq!(f["Dependency · Test"], "2.1.0");
     assert_eq!(f["Dependency · name"], ">=1.0");
     assert!(f.contains_key("Feature · foo"));
+}
+
+#[test]
+fn delimited_limits_apply_before_decoding_excess_columns() {
+    let read = |d: &[u8]| table(d, b',', &mut Fields::new());
+    assert!(read(&vec![b','; 65536]).is_err());
+    assert!(read(format!("id,name\n1,{}", ",".repeat(256)).as_bytes()).is_err());
+    let quoted = format!("id,name\n1,\"{}\nline\"", ",".repeat(500));
+    let t = read(quoted.as_bytes()).unwrap();
+    assert_eq!(t.rows[0].len(), 2);
+    assert!(t.rows[0][1].ends_with("\nline"));
+    let full = format!("a\n{}", "a".repeat(1024 * 1024));
+    assert!(read(full.as_bytes()).is_ok());
+    assert!(read(format!("{full}b").as_bytes()).is_err());
+    let wide = ",".repeat(255);
+    assert_eq!(read(wide.as_bytes()).unwrap().headers.len(), 256);
 }

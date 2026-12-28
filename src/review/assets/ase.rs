@@ -1,10 +1,10 @@
 use super::*;
 use std::io::Cursor;
 fn word(b: &[u8], i: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize)
+    Some(u16::from_le_bytes(b.get(i..)?.get(..2)?.try_into().ok()?) as usize)
 }
 fn long(b: &[u8], i: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
+    Some(u32::from_le_bytes(b.get(i..)?.get(..4)?.try_into().ok()?) as usize)
 }
 
 // Bound compressed output before asefile allocates or inflates cel contents.
@@ -12,6 +12,9 @@ fn validate(data: &[u8]) -> Option<()> {
     validate_cels(data, &mut Fields::new())
 }
 fn validate_cels(data: &[u8], fields: &mut Fields) -> Option<()> {
+    scan(data, fields, &mut Vec::new())
+}
+fn scan(data: &[u8], fields: &mut Fields, offsets: &mut Vec<usize>) -> Option<()> {
     let frames = word(data, 6)?;
     let (w, h) = (word(data, 8)?, word(data, 10)?);
     let depth = match word(data, 12)? {
@@ -25,12 +28,12 @@ fn validate_cels(data: &[u8], fields: &mut Fields) -> Option<()> {
         || !(1..=240).contains(&frames)
         || w.min(h) == 0
         || w.max(h) > 2048
-        || w * h * frames > 8_388_608
+        || w * h * frames > settings::current().frame_limit() / 4
     {
         return None;
     }
     let mut rest = data.get(128..)?;
-    let mut budget = 32 * 1024 * 1024usize;
+    let mut budget = settings::current().frame_limit();
     let mut layers = 0;
     let mut chunks = 0;
     for frame in 0..frames {
@@ -57,6 +60,7 @@ fn validate_cels(data: &[u8], fields: &mut Fields) -> Option<()> {
             let info = chunk.get(6..)?;
             match word(chunk, 4)? {
                 0x2004 => {
+                    offsets.push(data.len() - body.len() + 6);
                     layers += 1;
                     if layers > 256 || word(info, 2)? > 1 || word(info, 4)? > 32 {
                         return None;
@@ -267,6 +271,9 @@ fn one_pixel_layer() {
     assert_eq!(frames[0].pixels.pixels[0], Color32::RED);
     assert_eq!(frames[0].ms, 75.);
     assert_eq!(isolate(&data, 0).unwrap()[0].pixels.pixels[0], Color32::RED);
+    let hidden = visible(&data, &BTreeMap::from([(0, false)]), &|| false).unwrap();
+    assert_eq!(hidden[0].pixels.pixels[0].a(), 0);
+    assert_eq!(isolate(&data, 0).unwrap()[0].pixels.pixels[0], Color32::RED);
     assert!(fields["Layer 000"].starts_with("A"));
     assert!(fields["Tag · Idle"].starts_with("1–1"));
     assert!(fields["Cel · layer 0 · frame 1"].starts_with("1 × 1"));
@@ -285,6 +292,39 @@ pub(super) fn isolate(data: &[u8], id: u32) -> Option<Vec<animation::Frame>> {
                 img.as_raw(),
             )),
             ms: file.frame(i).duration() as f64,
+        });
+    }
+    Some(frames)
+}
+
+// Override only visibility bits in a validated, private preview buffer.
+// Let asefile apply its usual group, blend, opacity and linked cel rules.
+pub(super) fn visible(
+    data: &[u8],
+    changes: &BTreeMap<u32, bool>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<animation::Frame>> {
+    let mut offsets = Vec::new();
+    scan(data, &mut Fields::new(), &mut offsets)?;
+    let mut copy = data.to_vec();
+    for (&id, &on) in changes {
+        if let Some(&position) = offsets.get(id as usize) {
+            copy[position] = (copy[position] & !1) | u8::from(on);
+        }
+    }
+    let file = asefile::AsepriteFile::read(Cursor::new(copy)).ok()?;
+    let mut frames = vec![];
+    for i in 0..file.num_frames() {
+        if cancelled() {
+            return None;
+        }
+        let frame = file.frame(i);
+        frames.push(animation::Frame {
+            pixels: std::sync::Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                [file.width(), file.height()],
+                frame.image().as_raw(),
+            )),
+            ms: frame.duration() as f64,
         });
     }
     Some(frames)

@@ -61,5 +61,59 @@ fn page_bounds() {
         render(doc.clone().into_bytes(), 1).unwrap().0.size,
         [1400, 700]
     );
+    let strip = thumbnails(doc.clone().into_bytes(), 1, &|| false).unwrap();
+    assert_eq!(strip[0].1.size, [96, 48]);
     assert!(render(doc.into_bytes(), 2).is_err());
+}
+
+#[cfg(feature = "pdf-preview")]
+pub(super) fn thumbnails(
+    bytes: Vec<u8>,
+    first: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<(usize, egui::ColorImage)>, String> {
+    use hayro::{hayro_syntax::Pdf, PixmapSettings, RenderCache};
+    let doc = Pdf::new(bytes).map_err(|_| "Cannot open this PDF")?;
+    let mut result = vec![];
+    let cache = RenderCache::new();
+    for (index, page) in doc
+        .pages()
+        .iter()
+        .enumerate()
+        .skip(first.saturating_sub(1))
+        .take(5)
+    {
+        if cancelled() {
+            return Err("Page previews cancelled".into());
+        }
+        let (w, h) = page.render_dimensions();
+        let scale = 96. / w.max(h);
+        if !(scale.is_finite() && w * scale >= 1. && h * scale >= 1.) {
+            continue;
+        }
+        let settings = PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        };
+        let pix = hayro::render(
+            page,
+            &cache,
+            &Default::default(),
+            &Default::default(),
+            &settings,
+        );
+        let image = egui::ColorImage::from_rgba_premultiplied(
+            [pix.width() as usize, pix.height() as usize],
+            pix.data_as_u8_slice(),
+        );
+        result.push((index + 1, image));
+    }
+    Ok(result)
+}
+
+#[cfg(all(test, not(feature = "pdf-preview")))]
+#[test]
+fn missing_renderer_explains_build_option() {
+    assert!(render(vec![], 1).unwrap_err().contains("pdf-preview"));
 }

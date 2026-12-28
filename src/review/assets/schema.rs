@@ -96,6 +96,8 @@ fn entries(v: &Value) -> impl Iterator<Item = (&String, &Value)> {
 }
 pub(super) fn json(doc: &Value, fields: &mut Fields) {
     for key in [
+        "require",
+        "require-dev",
         "dependencies",
         "devDependencies",
         "peerDependencies",
@@ -129,6 +131,35 @@ pub(super) fn json(doc: &Value, fields: &mut Fields) {
             if !name.is_empty() && version.starts_with(|c: char| c.is_ascii_digit()) {
                 field(fields, &format!("Dependency · {name}"), version);
             }
+        }
+    }
+    if doc.get("asyncapi").is_some() {
+        for (name, channel) in entries(&doc["channels"]) {
+            field(
+                fields,
+                &format!("Channel · {name}"),
+                channel["address"].as_str().unwrap_or(name),
+            );
+            for action in ["subscribe", "publish"] {
+                if let Some(op) = channel.get(action) {
+                    field(
+                        fields,
+                        &format!("Endpoint · {action} {name}"),
+                        op["operationId"].as_str().unwrap_or("Declared"),
+                    );
+                }
+            }
+        }
+        for (name, op) in entries(&doc["operations"]) {
+            field(
+                fields,
+                &format!("Endpoint · {name}"),
+                &format!(
+                    "{} {}",
+                    op["action"].as_str().unwrap_or(""),
+                    op["channel"]["$ref"].as_str().unwrap_or("")
+                ),
+            );
         }
     }
     if doc.get("openapi").is_some() || doc.get("swagger").is_some() {
@@ -450,4 +481,15 @@ fn nested_messages_keep_outer_scope() {
     compare(&mut pair);
     assert_eq!(pair[1].fields["A · #1"], "optional B child");
     assert!(pair[1].fields.contains_key("Review · A.B · #2"));
+}
+
+#[test]
+fn asynchronous_channels_and_composer() {
+    let mut f = Fields::new();
+    json(
+        &serde_json::json!({"asyncapi":"2.6.0","channels":{"news":{"subscribe":{"operationId":"read"}}},"require":{"vendor/lib":"^2.0"}}),
+        &mut f,
+    );
+    assert_eq!(f["Endpoint · subscribe news"], "read");
+    assert_eq!(f["Dependency · require/vendor/lib"], "^2.0");
 }

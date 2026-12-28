@@ -68,7 +68,10 @@ pub(super) fn mul(a: &Mat, b: &Mat) -> Mat {
 pub(super) fn apply(m: &Mat, p: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|j| m[3][j] + (0..3).map(|i| m[i][j] * p[i]).sum::<f32>())
 }
-pub(super) fn instances<'a>(doc: &'a Value, fields: &mut Fields) -> Option<Vec<(&'a Value, Mat)>> {
+pub(super) fn instances<'a>(
+    doc: &'a Value,
+    fields: &mut Fields,
+) -> Option<Vec<(&'a Value, Mat, &'a Value)>> {
     let meshes = doc["meshes"].as_array()?;
     for key in [
         "materials",
@@ -83,7 +86,13 @@ pub(super) fn instances<'a>(doc: &'a Value, fields: &mut Fields) -> Option<Vec<(
         }
     }
     let Some(scenes) = doc["scenes"].as_array() else {
-        return Some(meshes.iter().take(1024).map(|m| (m, ID)).collect());
+        return Some(
+            meshes
+                .iter()
+                .take(1024)
+                .map(|m| (m, ID, &m["weights"]))
+                .collect(),
+        );
     };
     let scene = scenes.get(usize::try_from(doc["scene"].as_u64().unwrap_or(0)).ok()?)?;
     let nodes = doc["nodes"].as_array()?;
@@ -146,7 +155,8 @@ pub(super) fn instances<'a>(doc: &'a Value, fields: &mut Fields) -> Option<Vec<(
             &format!("{:?}", apply(&world, [0.; 3])),
         );
         if let Some(i) = node["mesh"].as_u64() {
-            out.push((meshes.get(usize::try_from(i).ok()?)?, world))
+            let mesh = meshes.get(usize::try_from(i).ok()?)?;
+            out.push((mesh, world, node.get("weights").unwrap_or(&mesh["weights"])))
         }
         push(&mut stack, &node["children"], world, depth + 1)?;
     }

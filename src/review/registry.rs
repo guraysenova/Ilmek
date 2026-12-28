@@ -30,35 +30,86 @@ pub(super) fn lookup(path: &str) -> Capabilities {
     registered(&extension(file))
 }
 
+pub(super) fn camera(ext: &str) -> bool {
+    matches!(ext, "dng" | "nef" | "arw" | "cr2" | "pef" | "nrw")
+}
 pub(super) fn registered(ext: &str) -> Capabilities {
+    if camera(ext) {
+        return Capabilities {
+            image: true,
+            inspect: true,
+            thumbnail: true,
+            audio: false,
+        };
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(ext, "avif" | "heic" | "heif") {
+        return Capabilities {
+            image: true,
+            inspect: true,
+            thumbnail: true,
+            audio: false,
+        };
+    }
+    if ext == "laz" {
+        return Capabilities {
+            inspect: true,
+            thumbnail: cfg!(feature = "laz-preview"),
+            ..Default::default()
+        };
+    }
+    if let Some(thumbnail) = super::assets::containers::thumbnail(ext) {
+        return Capabilities {
+            inspect: true,
+            thumbnail,
+            ..Default::default()
+        };
+    }
     match ext {
-        "zip" | "jar" | "apk" | "vsix" | "nupkg" | "pex" | "fbx" | "dae" | "usd" | "usda"
-        | "usdz" | "mtl" | "3mf" | "act" | "ase" | "aseprite" | "avi" | "drl" | "dxf" | "gbl"
-        | "gbr" | "gco" | "gcode" | "geojson" | "glb" | "gltf" | "gpl" | "gpx" | "gtl" | "hex"
-        | "iges" | "igs" | "kicad_pcb" | "kml" | "las" | "ldtk" | "ldtkl" | "npy" | "npz"
-        | "obj" | "woff" | "otf" | "pal" | "pcd" | "ply" | "shp" | "step" | "stl" | "stp"
-        | "tmj" | "tmx" | "ttc" | "ttf" | "vox" | "xyz" => Capabilities {
+        "amf" | "binvox" | "off" | "coff" | "zip" | "jar" | "apk" | "vsix" | "nupkg" | "pex"
+        | "fbx" | "dae" | "usd" | "usda" | "usdz" | "mtl" | "3mf" | "act" | "ase" | "aseprite"
+        | "avi" | "drl" | "dxf" | "gbl" | "gbr" | "gco" | "gcode" | "geojson" | "glb" | "gltf"
+        | "gpl" | "gpx" | "gtl" | "hex" | "iges" | "igs" | "kicad_pcb" | "kml" | "las" | "ldtk"
+        | "ldtkl" | "npy" | "npz" | "obj" | "woff" | "otf" | "pal" | "pcd" | "ply" | "shp"
+        | "step" | "stl" | "stp" | "tmj" | "tmx" | "ttc" | "ttf" | "vox" | "xyz" => Capabilities {
             image: false,
             inspect: true,
             thumbnail: true,
             audio: false,
         },
-        "nc" | "cdf" | "abc" | "epub" | "rtf" | "xm" | "it" | "s3m" | "mod" | "fnt" | "tsx"
-        | "mtlx" | "strings" | "tex" | "latex" | "adoc" | "arb" | "asciidoc" | "ass" | "avsc"
-        | "cer" | "cfg" | "crt" | "csproj" | "css" | "csv" | "db" | "der" | "dll" | "docx"
-        | "dot" | "drawio" | "dylib" | "elf" | "excalidraw" | "exe" | "frag" | "ftl"
-        | "gdshader" | "glsl" | "gql" | "graphql" | "graphqls" | "gv" | "gz" | "har" | "hlsl"
-        | "htm" | "html" | "ini" | "ipynb" | "json" | "jsonl" | "kicad_mod" | "kicad_sch"
-        | "kicad_sym" | "log" | "m4v" | "markdown" | "mat" | "md" | "mermaid" | "meta" | "mid"
-        | "midi" | "mmd" | "mo" | "mov" | "mp4" | "musicxml" | "ndjson" | "nuspec" | "odp"
-        | "ods" | "odt" | "onnx" | "pem" | "plantuml" | "po" | "pot" | "pptx" | "prefab"
-        | "properties" | "proto" | "puml" | "qml" | "resx" | "safetensors" | "shader" | "so"
-        | "sql" | "sqlite" | "sqlite3" | "srt" | "ssa" | "tar" | "tgz" | "toml" | "tres"
-        | "tscn" | "tsj" | "tsv" | "ui" | "unity" | "vert" | "vtt" | "wgsl" | "xaml" | "xhtml"
-        | "xlf" | "xliff" | "xlsx" | "xml" | "xsd" | "yaml" | "yml" => Capabilities {
+        "xcstrings" | "graphml" | "psv" | "mxl" | "metal" | "comp" | "geom" | "tesc" | "tese"
+        | "glslinc" | "hlsli" | "cginc" | "compute" | "fxml" | "axaml" | "uxml" | "xib"
+        | "storyboard" | "x3d" | "scml" | "bvh" | "nc" | "cdf" | "abc" | "epub" | "rtf" | "xm"
+        | "it" | "s3m" | "mod" | "fnt" | "tsx" | "mtlx" | "strings" | "tex" | "latex" | "adoc"
+        | "arb" | "asciidoc" | "ass" | "avsc" | "cer" | "cfg" | "crt" | "csproj" | "css"
+        | "csv" | "db" | "der" | "dll" | "docx" | "dot" | "drawio" | "dylib" | "elf"
+        | "excalidraw" | "exe" | "frag" | "ftl" | "gdshader" | "glsl" | "gql" | "graphql"
+        | "graphqls" | "gv" | "gz" | "har" | "hlsl" | "htm" | "html" | "ini" | "ipynb" | "json"
+        | "jsonl" | "kicad_mod" | "kicad_sch" | "kicad_sym" | "log" | "m4v" | "markdown"
+        | "mat" | "md" | "mermaid" | "meta" | "mid" | "midi" | "mmd" | "mo" | "mov" | "mp4"
+        | "musicxml" | "ndjson" | "nuspec" | "odp" | "ods" | "odt" | "onnx" | "pem"
+        | "plantuml" | "po" | "pot" | "pptx" | "prefab" | "properties" | "proto" | "puml"
+        | "qml" | "resx" | "safetensors" | "shader" | "so" | "sql" | "sqlite" | "sqlite3"
+        | "srt" | "ssa" | "tar" | "tgz" | "toml" | "tres" | "tscn" | "tsj" | "tsv" | "ui"
+        | "unity" | "vert" | "vtt" | "wgsl" | "xaml" | "xhtml" | "xlf" | "xliff" | "xlsx"
+        | "xml" | "xsd" | "yaml" | "yml" => Capabilities {
             image: false,
             inspect: true,
-            thumbnail: false,
+            thumbnail: matches!(
+                ext,
+                "docx"
+                    | "odt"
+                    | "md"
+                    | "markdown"
+                    | "rtf"
+                    | "epub"
+                    | "ipynb"
+                    | "html"
+                    | "htm"
+                    | "pptx"
+                    | "adoc"
+                    | "asciidoc"
+            ),
             audio: false,
         },
         "apng" | "gif" => Capabilities {
@@ -78,10 +129,10 @@ pub(super) fn registered(ext: &str) -> Capabilities {
         "aac" | "m4a" | "mka" | "mkv" | "webm" | "flac" | "mp3" | "ogg" => Capabilities {
             image: false,
             inspect: true,
-            thumbnail: false,
+            thumbnail: matches!(ext, "mkv" | "webm"),
             audio: true,
         },
-        "aif" | "aiff" | "wav" => Capabilities {
+        "au" | "snd" | "aif" | "aiff" | "wav" => Capabilities {
             image: false,
             inspect: true,
             thumbnail: true,
@@ -96,15 +147,52 @@ pub(super) fn registered(ext: &str) -> Capabilities {
 pub(super) fn detect(path: &str, data: &[u8]) -> String {
     let ext = extension(path);
     let head = &data[..data.len().min(4096)];
+    if let Some(kind) = super::assets::containers::detect(head) {
+        return kind.into();
+    }
+    if matches!(ext.as_str(), "blend" | "unitypackage") && head.starts_with(&[31, 139]) {
+        return ext;
+    }
+    if head.starts_with(b"\0\0\x01\xb3") {
+        return "m2v".into();
+    }
+    if head.get(8..12) == Some(b"DUCK") && data.len() >= 4096 {
+        return "duckdb".into();
+    }
+    if head.starts_with(b"LASF") && head.len() >= 227 {
+        return if head[104] & 128 != 0 { "laz" } else { "las" }.into();
+    }
+    if head.starts_with(b"OggS") {
+        if let Some(n) = head.get(26) {
+            let packet = head.get(27 + usize::from(*n)..).unwrap_or_default();
+            if packet.starts_with(b"OpusHead") {
+                return "opus".into();
+            }
+            if packet.starts_with(b"\x80theora") {
+                return "ogv".into();
+            }
+        }
+    }
+    if head.get(4..8) == Some(b"ftyp") {
+        match head.get(8..12) {
+            Some(b"avif" | b"avis") => return "avif".into(),
+            Some(b"heic" | b"heix") => return "heic".into(),
+            Some(b"mif1" | b"msf1") => return "heif".into(),
+            _ => (),
+        }
+    }
     if head.starts_with(b"PK\x03\x04") {
         if let Some(kind) = package(data) {
             return kind.into();
         }
         return match ext.as_str() {
-            "docx" | "pptx" | "xlsx" | "ods" | "odt" | "odp" | "ora" | "kra" | "npz" | "3mf"
-            | "jar" | "vsix" | "nupkg" | "apk" | "epub" | "usdz" => ext,
+            "fcstd" | "mxl" | "docx" | "pptx" | "xlsx" | "ods" | "odt" | "odp" | "ora" | "kra"
+            | "npz" | "3mf" | "jar" | "vsix" | "nupkg" | "apk" | "epub" | "usdz" => ext,
             _ => "zip".into(),
         };
+    }
+    if head.starts_with(b".snd") {
+        return "au".into();
     }
     if head.starts_with(b"FORM") && head.get(8..12) == Some(b"AIFF") {
         return "aiff".into();
@@ -137,6 +225,9 @@ pub(super) fn detect(path: &str, data: &[u8]) -> String {
         if head.starts_with(prefix) {
             return kind.into();
         }
+    }
+    if camera(&ext) && (head.starts_with(b"II*\0") || head.starts_with(b"MM\0*")) {
+        return ext;
     }
     if let Ok(fmt) = image::guess_format(head) {
         if let Some(e) = fmt.extensions_str().iter().find(|e| registered(e).image) {
@@ -203,6 +294,7 @@ pub(super) fn mime(ext: &str) -> Option<&'static str> {
         "webp" => "image/webp",
         "svg" | "svgz" => "image/svg+xml",
         "pdf" => "application/pdf",
+        "au" | "snd" => "audio/basic",
         "aif" | "aiff" => "audio/aiff",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",

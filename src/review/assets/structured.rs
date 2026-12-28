@@ -10,7 +10,7 @@ fn parse(data: &[u8]) -> Option<Value> {
     if data.len() > 2 * 1024 * 1024 {
         return None;
     }
-    let doc = serde_json::from_slice::<Value>(data).ok()?;
+    let doc = bounded::json(data)?;
     let mut count = 0;
     fn within(v: &Value, depth: usize, count: &mut usize) -> bool {
         *count += 1;
@@ -90,7 +90,52 @@ fn entry(
         });
 }
 impl Tree {
-    pub(super) fn draw(&mut self, ui: &mut Ui, sides: &[Asset; 2]) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, tools: &mut Ui, sides: &[Asset; 2]) {
+        if sides
+            .iter()
+            .any(|a| a.fields.keys().any(|k| k.starts_with("Placement · ")))
+        {
+            ui.collapsing("Assembly tree", |ui| {
+                let Some(values) = self.loaded.get(ui, {
+                    let input = matches!(self.loaded, HistoryLoad::Idle).then(|| {
+                        sides.each_ref().map(|s| {
+                            s.fields
+                                .iter()
+                                .filter_map(|(k, v)| {
+                                    Some((k.strip_prefix("Placement · ")?.to_owned(), v.clone()))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    move || {
+                        Ok(input.unwrap_or_default().map(|parts| {
+                            let mut root = serde_json::json!({});
+                            for (path, placement) in parts {
+                                let mut node = &mut root;
+                                for id in path.split('/') {
+                                    node = &mut node[id];
+                                }
+                                node["Transform"] = Value::String(placement);
+                            }
+                            Some(root)
+                        }))
+                    }
+                }) else {
+                    return;
+                };
+                ScrollArea::both().max_height(240.).show(ui, |ui| {
+                    entry(
+                        ui,
+                        "Build",
+                        values[0].as_ref(),
+                        values[1].as_ref(),
+                        0,
+                        &mut 768,
+                    );
+                });
+            });
+            return;
+        }
         if !sides.iter().any(|a| {
             a.fields
                 .get("Media type")
@@ -120,12 +165,13 @@ impl Tree {
                         return;
                     }
                 }
-                ui.horizontal_wrapped(|ui| {
+                chrome::heading(tools, "JSON tree");
+                tools.horizontal_wrapped(|ui| {
                     for (i, action) in ["Collapse branches", "Expand all", "Expand changes"]
                         .iter()
                         .enumerate()
                     {
-                        if ui.small_button(*action).clicked() {
+                        if ui.button(*action).clicked() {
                             self.mode = i;
                             self.generation = self.generation.wrapping_add(1);
                         }
@@ -133,7 +179,7 @@ impl Tree {
                     for (i, v) in values.iter().enumerate() {
                         if let Some(v) = v {
                             if ui
-                                .small_button(["Copy formatted Before", "Copy formatted After"][i])
+                                .button(["Copy formatted Before", "Copy formatted After"][i])
                                 .clicked()
                             {
                                 if let Ok(text) = serde_json::to_string_pretty(v) {

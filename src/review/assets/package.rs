@@ -30,7 +30,14 @@ pub(super) fn archive(data: &[u8], fields: &mut Fields) -> Option<()> {
         tar(data, fields)
     }
 }
-fn tar(mut bytes: &[u8], fields: &mut Fields) -> Option<()> {
+fn tar(bytes: &[u8], fields: &mut Fields) -> Option<()> {
+    visit_tar(bytes, fields, |_, _| Some(()))
+}
+pub(super) fn visit_tar<'a>(
+    mut bytes: &'a [u8],
+    fields: &mut Fields,
+    mut visit: impl FnMut(&str, &'a [u8]) -> Option<()>,
+) -> Option<()> {
     let mut largest = (0, String::new());
     for index in 0..2048 {
         let h = bytes.get(..512)?;
@@ -73,6 +80,9 @@ fn tar(mut bytes: &[u8], fields: &mut Fields) -> Option<()> {
             b'1' => "link",
             _ => "extension",
         };
+        if kind == "file" {
+            visit(&name, body)?;
+        }
         if size > largest.0 {
             largest = (size, name.clone())
         }

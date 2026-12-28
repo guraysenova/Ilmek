@@ -99,7 +99,7 @@ impl Preview {
             return None;
         }
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
+        chrome::bar(ui, |ui| {
             let n = s.selected.len();
             if n == 0 {
                 ui.weak("Select lines in the gutter · Shift-click for a range");
@@ -363,6 +363,45 @@ mod tests {
                 .apply(&self.0, FILE, new, action)
                 .unwrap()
         }
+    }
+    #[test]
+    fn selected_lines_recheck_in_the_worker_before_mutation() {
+        let r = Repo::setup("background", "base\n");
+        r.write("base\nadded\n");
+        let mut app = Dashboard::default();
+        app.desk.paths = vec![r.0.clone()];
+        let queue = |app: &mut Dashboard, view, action| {
+            app.file_work(
+                r.0.clone(),
+                changes::FileWork::Apply(Box::new(view), FILE.into(), false, action),
+            );
+            let events = app.rx.take().unwrap().into_iter().collect::<Vec<_>>();
+            assert!(matches!(
+                events.as_slice(),
+                [Event::Status(..), Event::Files(..), Event::FileReview(..)]
+            ));
+            events.into_iter().last().unwrap()
+        };
+        let stale = r.select(false, false, &["+added"]);
+        r.write("base\nexternal\n");
+        assert!(matches!(
+            queue(&mut app, stale, Action::Discard),
+            Event::FileReview(_, Err(_))
+        ));
+        assert_eq!(r.disk(), "base\nexternal\n");
+        assert!(matches!(
+            queue(
+                &mut app,
+                r.select(false, false, &["+external"]),
+                Action::Stage
+            ),
+            Event::FileReview(_, Ok(changes::FileReview::Applied(_)))
+        ));
+        assert_eq!(r.index(), r.disk());
+        app.file_work(r.0.clone(), changes::FileWork::Draft);
+        assert!(
+            matches!(app.rx.take().unwrap().recv().unwrap(),Event::FileReview(_,Ok(changes::FileReview::Draft(text))) if text.contains("+external"))
+        );
     }
     #[test]
     fn partial_replacements_preserve_adjacent_lines_and_staging() {
