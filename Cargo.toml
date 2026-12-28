@@ -37,7 +37,7 @@ unicode-bidi = "0.3.18"
 brotli-decompressor = "6.4.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
-rfd = "0.15"
+rfd = "0.18"
 serde = {version="1", features=["derive"]}
 serde_json = {version="1", features=["raw_value"]}
 dirs = "6"
